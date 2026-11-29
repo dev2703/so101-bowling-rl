@@ -12,10 +12,41 @@ import pytest
 import torch
 from gymnasium.utils.env_checker import check_env
 
-from so101_bowling import DeliveryPhase, DeliveryScorer, SO101BowlingEnv, ScorerConfig, load_config
+from so101_bowling import (
+    ACTOR_OBS_DIM,
+    CRITIC_OBS_DIM,
+    OBS_LAYOUT_VERSION,
+    DeliveryPhase,
+    DeliveryScorer,
+    SO101BowlingEnv,
+    ScorerConfig,
+    load_config,
+)
+from so101_bowling.policy import (
+    ActorCritic,
+    RunningObsNorm,
+    load_actor,
+    load_resume_checkpoint,
+    save_checkpoint,
+)
 from so101_bowling.scorer import SubstepSnapshot
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _assert_asymmetric_payload(payload: dict) -> None:
+    assert payload["obs_layout_version"] == OBS_LAYOUT_VERSION == 2
+    assert payload["obs_dim"] == ACTOR_OBS_DIM == 30
+    assert payload["critic_obs_dim"] == CRITIC_OBS_DIM == 69
+    assert payload["act_dim"] == 4
+    for prefix, dim in (("", 30), ("critic_", 69)):
+        for name in ("mean", "std", "var"):
+            stat = payload[f"{prefix}obs_{name}"]
+            assert stat.shape == (dim,) and stat.dtype == torch.float32
+        assert payload[f"{prefix}obs_count"] > 0
+    assert len(payload["best_score"]) == 3
+    assert payload["actor_state_dict"]["net.0.weight"].shape[1] == 30
+    assert payload["critic_state_dict"]["0.weight"].shape[1] == 69
 
 
 def _make_snap(
@@ -80,9 +111,12 @@ def test_env_reset_step_and_determinism() -> None:
     obs1, info1 = env1.reset(seed=7)
     obs2, info2 = env2.reset(seed=7)
     assert info1 == {} and info2 == {}
-    assert obs1.shape == (53,) and obs1.dtype == np.float32
-    assert np.all(np.isfinite(obs1))
-    assert np.array_equal(obs1, obs2)
+    shapes = {"actor": (30,), "critic": (69,)}
+    assert {k: space.shape for k, space in env1.observation_space.items()} == shapes
+    for key, shape in shapes.items():
+        assert obs1[key].shape == shape and obs1[key].dtype == np.float32
+        assert np.all(np.isfinite(obs1[key]))
+        assert np.array_equal(obs1[key], obs2[key])
 
     assert env1.action_space.shape == (4,)
     assert env1.action_space.dtype == np.float32
@@ -92,9 +126,10 @@ def test_env_reset_step_and_determinism() -> None:
         act = rng.uniform(-0.5, 0.5, size=(4,)).astype(np.float32)
         o1, r1, t1, tr1, _ = env1.step(act)
         o2, r2, t2, tr2, _ = env2.step(act)
-        assert o1.shape == (53,) and o1.dtype == np.float32
-        assert np.all(np.isfinite(o1))
-        assert np.array_equal(o1, o2)
+        for key, shape in shapes.items():
+            assert o1[key].shape == shape and o1[key].dtype == np.float32
+            assert np.all(np.isfinite(o1[key]))
+            assert np.array_equal(o1[key], o2[key])
         assert r1 == r2 and t1 == t2 and tr1 == tr2
         if t1 or tr1:
             break
@@ -163,10 +198,7 @@ def test_train_and_eval_cli_smoke(tmp_path: Path) -> None:
     payload = torch.load(ckpt, map_location="cpu", weights_only=True)
     for key in ("actor_state_dict", "obs_dim", "act_dim", "obs_mean", "obs_std", "args"):
         assert key in payload
-    assert payload["obs_dim"] == 53
-    assert payload["act_dim"] == 4
-    assert payload["obs_mean"].shape == (53,)
-    assert payload["obs_std"].shape == (53,)
+    _assert_asymmetric_payload(payload)
 
     eval_cmd = [
         sys.executable,
@@ -379,6 +411,7 @@ def test_train_checkpointing_and_resume(tmp_path: Path) -> None:
     for k in ("critic_state_dict", "optimizer_state_dict", "obs_var", "obs_count", "global_step"):
         assert k in payload
     assert payload["global_step"] == 128
+    _assert_asymmetric_payload(payload)
 
     ckpt_resumed = tmp_path / "ppo_resumed.pt"
     subprocess.run(
@@ -408,6 +441,11 @@ def test_train_checkpointing_and_resume(tmp_path: Path) -> None:
     )
     resumed_payload = torch.load(ckpt_resumed, map_location="cpu", weights_only=True)
     assert resumed_payload["global_step"] == 192
+    _assert_asymmetric_payload(resumed_payload)
+    # Both normalizers continue from the step-64 statistics instead of restarting.
+    step64_payload = torch.load(step64, map_location="cpu", weights_only=True)
+    for key in ("obs_count", "critic_obs_count"):
+        assert resumed_payload[key] > step64_payload[key] + 128
 
 
 def test_workspace_config_rejects_unknown_keys(tmp_path: Path) -> None:
@@ -429,7 +467,8 @@ def _dr_state(env: SO101BowlingEnv, seed: int) -> dict[str, np.ndarray]:
     ids = env.ids
     ball = ids.ball_joint_qpos_addr
     return {
-        "obs": obs,
+        "actor_obs": obs["actor"],
+        "critic_obs": obs["critic"],
         "ball_mass": env.model.body_mass[[ids.ball_body_id]],
         "pin_mass": env.model.body_mass[ids.pin_body_ids],
         "pair_friction": env.model.pair_friction.copy(),
@@ -454,7 +493,8 @@ def test_dr_varies_across_seeds_and_is_deterministic() -> None:
         assert np.all((tilt > 0.0) & (tilt <= env.cfg.dr.pin_init_tilt_deg + 0.2))
 
     nominal = SO101BowlingEnv(dr=False)
-    assert np.array_equal(nominal.reset(seed=1)[0], nominal.reset(seed=999)[0])
+    obs, other_obs = nominal.reset(seed=1)[0], nominal.reset(seed=999)[0]
+    assert all(np.array_equal(obs[k], other_obs[k]) for k in ("actor", "critic"))
 
 
 def test_dr_pins_stay_upright_without_impact() -> None:
@@ -580,22 +620,20 @@ def test_vectorized_train_saves_deterministic_best(tmp_path: Path) -> None:
     assert "R[" in res_train.stdout
     assert "EVAL" in res_train.stdout
     best_payload = torch.load(best, map_location="cpu", weights_only=True)
-    assert best_payload["best_return_kind"] == "eval"
+    _assert_asymmetric_payload(best_payload)
+    pins, strike, det_ret = best_payload["best_score"]
+    assert 0.0 <= pins <= 3.0 and 0.0 <= strike <= 1.0 and np.isfinite(det_ret)
 
-    # Resuming a legacy checkpoint (no best_return_kind) must reset best_ret so deterministic eval replaces _best.pt.
-    legacy = tmp_path / "legacy.pt"
-    legacy_payload = dict(best_payload)
-    legacy_payload.pop("best_return_kind")
-    legacy_payload["best_return"] = 1e6
-    legacy_payload["global_step"] = 64
-    torch.save(legacy_payload, legacy)
-    resumed_out = tmp_path / "legacy_resumed.pt"
+    # A malformed best_score resets on resume, so deterministic eval replaces _best.pt.
+    malformed = tmp_path / "malformed.pt"
+    torch.save({**best_payload, "best_score": 1e6, "global_step": 64}, malformed)
+    resumed_out = tmp_path / "malformed_resumed.pt"
     subprocess.run(
         [
             sys.executable,
             str(REPO_ROOT / "scripts" / "train.py"),
             "--resume",
-            str(legacy),
+            str(malformed),
             "--num-envs",
             "2",
             "--eval-every",
@@ -617,11 +655,11 @@ def test_vectorized_train_saves_deterministic_best(tmp_path: Path) -> None:
         text=True,
         check=True,
     )
-    resumed_best = tmp_path / "legacy_resumed_best.pt"
+    resumed_best = tmp_path / "malformed_resumed_best.pt"
     assert resumed_best.exists()
     resumed_best_payload = torch.load(resumed_best, map_location="cpu", weights_only=True)
-    assert resumed_best_payload["best_return_kind"] == "eval"
-    assert resumed_best_payload["best_return"] < 1e5
+    assert resumed_best_payload["global_step"] == 128
+    assert np.all(np.isfinite(resumed_best_payload["best_score"]))
 
     eval_cmd = [
         sys.executable,
@@ -637,7 +675,10 @@ def test_vectorized_train_saves_deterministic_best(tmp_path: Path) -> None:
 
 
 def test_eval_import_is_headless() -> None:
-    code = "import sys; sys.path.insert(0, sys.argv[1]); import eval; assert 'mujoco.viewer' not in sys.modules"
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); import eval; "
+        "assert 'mujoco.viewer' not in sys.modules and 'train' not in sys.modules"
+    )
     subprocess.run(
         [sys.executable, "-c", code, str(REPO_ROOT / "scripts")], capture_output=True, text=True, check=True
     )
@@ -725,31 +766,62 @@ def test_dr_servo_dynamics_vary_reproduce_and_restore() -> None:
         assert np.array_equal(restored, expected)
 
 
-def test_dr_joint_reading_noise_is_seeded_and_leaves_state_untouched() -> None:
+def test_dr_joint_reading_noise_is_seeded_and_velocity_is_finite_difference() -> None:
+    cfg = load_config()
+    std = cfg.dr.joint_qpos_noise_std
     env, twin = SO101BowlingEnv(dr=True), SO101BowlingEnv(dr=True)
+    # Same seed without noise: identical physics shows the readings never feed back into the state.
+    quiet = SO101BowlingEnv(replace(cfg, dr=replace(cfg.dr, joint_qpos_noise_std=0.0)), dr=True)
+    action = np.array((0.2, 0.0, 0.0, 0.0), dtype=np.float32)
 
     def truth(e: SO101BowlingEnv) -> np.ndarray:
         ids = e.ids
         return np.concatenate((e.data.qpos[ids.active_qpos_addrs], e.data.qvel[ids.active_qvel_addrs]))
 
-    obs, twin_obs = env.reset(seed=3)[0], twin.reset(seed=3)[0]
-    action = np.array((0.2, 0.0, 0.0, 0.0), dtype=np.float32)
-    for _ in range(3):
-        assert np.array_equal(obs, twin_obs)
-        assert np.all(obs[:8] != truth(env).astype(np.float32))
-        std = np.repeat((env.cfg.dr.joint_qpos_noise_std, env.cfg.dr.joint_qvel_noise_std), 4)
-        assert np.all(np.abs(obs[:8] - truth(env)) < 6.0 * std)
-        obs, twin_obs = env.step(action)[0], twin.step(action)[0]
+    obs, twin_obs, quiet_obs = (e.reset(seed=3)[0] for e in (env, twin, quiet))
+    assert np.array_equal(obs["actor"][4:8], np.zeros(4))
+    for step in range(4):
+        if step:
+            prev_q = env._prev_q_obs.copy()
+            obs, twin_obs, quiet_obs = (e.step(action)[0] for e in (env, twin, quiet))
+            qd = (env._prev_q_obs - prev_q) / env._control_dt
+            assert np.array_equal(obs["actor"][4:8], qd.astype(np.float32))
+        assert all(np.array_equal(obs[k], twin_obs[k]) for k in ("actor", "critic"))
+        q_true = truth(env)[:4]
+        assert np.array_equal(obs["actor"][:4], env._prev_q_obs.astype(np.float32))
+        assert np.all(obs["actor"][:4] != q_true.astype(np.float32))
+        assert np.all(np.abs(env._prev_q_obs - q_true) < 6.0 * std)
+        assert np.array_equal(obs["critic"][:8], truth(env).astype(np.float32))
+        assert np.array_equal(truth(env), truth(quiet))
+        assert np.array_equal(obs["critic"], quiet_obs["critic"])
+        assert np.array_equal(quiet_obs["actor"][:4], q_true.astype(np.float32))
 
-    qpos, qvel = env.data.qpos.copy(), env.data.qvel.copy()
-    env._observation()
+    qpos, qvel, prev_q = env.data.qpos.copy(), env.data.qvel.copy(), env._prev_q_obs.copy()
+    rng = np.random.default_rng()
+    rng.bit_generator.state = env.np_random.bit_generator.state
+    q = env._read_actor_qpos()
+    assert np.array_equal(q, qpos[env.ids.active_qpos_addrs] + rng.normal(0.0, std, size=4))
+    # Building an observation is pure: no RNG draws and no state changes.
+    rng_state = env.np_random.bit_generator.state
+    first, second = env._observation(q, np.zeros(4)), env._observation(q, np.zeros(4))
+    assert env.np_random.bit_generator.state == rng_state
+    assert all(np.array_equal(first[k], second[k]) for k in ("actor", "critic"))
     assert np.array_equal(env.data.qpos, qpos) and np.array_equal(env.data.qvel, qvel)
+    assert np.array_equal(env._prev_q_obs, prev_q)
 
     clean = SO101BowlingEnv(dr=False)
     obs = clean.reset(seed=3)[0]
-    assert np.array_equal(obs[:8], truth(clean).astype(np.float32))
-    obs = clean.step(action)[0]
-    assert np.array_equal(obs[:8], truth(clean).astype(np.float32))
+    q = truth(clean)[:4]
+    assert np.array_equal(obs["actor"][:4], q.astype(np.float32))
+    assert np.array_equal(obs["actor"][4:8], np.zeros(4))
+    for _ in range(3):
+        obs = clean.step(action)[0]
+        q_prev, q = q, truth(clean)[:4]
+        assert np.array_equal(obs["actor"][:4], q.astype(np.float32))
+        assert np.array_equal(obs["actor"][4:8], ((q - q_prev) / clean._control_dt).astype(np.float32))
+        assert np.array_equal(obs["critic"][:8], truth(clean).astype(np.float32))
+    assert np.any(obs["actor"][4:8] != 0.0)
+    assert np.array_equal(clean.reset(seed=3)[0]["actor"][4:8], np.zeros(4))
 
 
 @pytest.mark.parametrize(
@@ -781,9 +853,6 @@ def test_dr_joint_reading_noise_is_seeded_and_leaves_state_untouched() -> None:
         ("dr", "joint_qpos_noise_std", False),
         ("dr", "joint_qpos_noise_std", float("inf")),
         ("dr", "joint_qpos_noise_std", float("nan")),
-        ("dr", "joint_qvel_noise_std", -0.001),
-        ("dr", "joint_qvel_noise_std", True),
-        ("dr", "joint_qvel_noise_std", float("inf")),
     ],
 )
 def test_env_rejects_invalid_servo_config(section: str, name: str, value: object) -> None:
@@ -812,3 +881,300 @@ def test_reset_clips_out_of_bounds_home_ctrl_to_cmd_target(delay: int) -> None:
     env.step(zero)
     np.testing.assert_array_equal(env.data.ctrl[actuators], env._cmd_target)
     np.testing.assert_array_equal(env._prev_delta, np.zeros(4))
+
+
+def test_obs_layouts_and_actor_isolation_from_privileged_state() -> None:
+    env = SO101BowlingEnv(dr=True)
+    env.reset(seed=0)
+    prev_q = env._prev_q_obs.copy()
+    obs = env.step(np.array((0.3, 0.2, -0.2, 0.1), dtype=np.float32))[0]
+    ids, data = env.ids, env.data
+    q_actor = env._prev_q_obs.copy()
+    qd_actor = (q_actor - prev_q) / env._control_dt
+    prev_delta = env._prev_delta / env.max_action_rad
+    paddle = data.site_xpos[ids.gripper_site_id]
+    ball = data.xpos[ids.ball_body_id]
+    ball_vel = data.qvel[ids.ball_joint_qvel_addr : ids.ball_joint_qvel_addr + 3]
+    pins = data.xpos[ids.pin_body_ids]
+    rack_to_ball = pins[:, :2].mean(axis=0) - ball[:2]
+    remaining = 1.0 - env._control_dt / env.delivery_timeout_s
+
+    actor = np.concatenate((
+        q_actor, qd_actor, prev_delta, paddle, ball, pins.ravel(), rack_to_ball, [remaining],
+    )).astype(np.float32)
+    critic = np.concatenate((
+        data.qpos[ids.active_qpos_addrs],
+        data.qvel[ids.active_qvel_addrs],
+        prev_delta,
+        paddle,
+        ball,
+        ball_vel,
+        pins.ravel(),
+        data.xmat[ids.pin_body_ids, 2::3].ravel(),
+        rack_to_ball,
+        env.scorer.critic_state(remaining),
+        env._dr_params,
+    )).astype(np.float32)
+    assert actor.shape == (ACTOR_OBS_DIM,) and critic.shape == (CRITIC_OBS_DIM,)
+    assert np.array_equal(obs["actor"], actor)
+    assert np.array_equal(obs["critic"], critic)
+
+    base = env._observation(q_actor, qd_actor)
+    snap, scorer = env._last_snapshot, env.scorer
+    data.qpos[ids.active_qpos_addrs] += 1.0
+    data.qvel[ids.active_qvel_addrs] += 1.0
+    snap.ball_vel[:] += 1.0
+    snap.pin_up_vectors[:] += 1.0
+    scorer.max_contact_fwd_disp += 1.0
+    scorer.pin_peak_tilt_deg = scorer.pin_peak_tilt_deg + 30.0
+    scorer.pin_impacted = ~scorer.pin_impacted
+    env._dr_params += 1.0
+    # One phase switch flips only two one-hot entries, so accumulate changes over every phase.
+    changed = np.zeros(CRITIC_OBS_DIM, dtype=bool)
+    for phase in DeliveryPhase:
+        scorer.phase = phase
+        mutated = env._observation(q_actor, qd_actor)
+        assert mutated["actor"].tobytes() == base["actor"].tobytes()
+        changed |= mutated["critic"] != base["critic"]
+    # qpos/qvel, ball_vel, pin up vectors, scorer state except remaining time, and DR parameters.
+    privileged = [*range(8), *range(18, 21), *range(30, 39), *range(41, 45), 46, *range(47, 69)]
+    assert np.flatnonzero(changed).tolist() == privileged
+
+
+def test_critic_dr_params_are_nominal_without_dr_and_match_randomized_model() -> None:
+    cfg = load_config()
+    env = SO101BowlingEnv(replace(cfg, dr=replace(cfg.dr, action_delay_steps_range=(2, 2))), dr=False)
+    ids = env.ids
+    bodies = [ids.ball_body_id, *ids.pin_body_ids]
+    pad, desk = ids.pad_pair_ids[0], ids.desk_pair_ids[0]
+    aids, dofs = ids.active_actuator_ids, ids.active_qvel_addrs
+
+    obs = env.reset(seed=1)[0]
+    mass = env.model.body_mass[bodies].copy()
+    friction = env.model.pair_friction.copy()
+    gain = env.model.actuator_gainprm[aids, 0].copy()
+    damping = env.model.dof_damping[dofs].copy()
+    np.testing.assert_allclose(mass, [cfg.ball.mass, *[cfg.pin.mass] * 3])
+    nominal = np.concatenate((mass, np.ones(11), [0.0])).astype(np.float32)
+    assert nominal.shape == (16,)
+    assert np.array_equal(obs["critic"][-16:], nominal)
+
+    env.dr_enabled = True
+    obs = env.reset(seed=1)[0]
+    model = env.model
+    sampled = np.concatenate((
+        model.body_mass[bodies],
+        [
+            model.pair_friction[pad, 0] / friction[pad, 0],
+            model.pair_friction[pad, 3] / friction[pad, 3],
+            model.pair_friction[desk, 3] / friction[desk, 3],
+        ],
+        model.actuator_gainprm[aids, 0] / gain,
+        model.dof_damping[dofs] / damping,
+        [2.0],
+    ))
+    np.testing.assert_allclose(obs["critic"][-16:], sampled, rtol=1e-6)
+    assert not np.any(np.isclose(obs["critic"][-16:], nominal))
+    stepped = env.step(np.zeros(4, dtype=np.float32))[0]
+    assert np.array_equal(stepped["critic"][-16:], obs["critic"][-16:])
+
+    env.dr_enabled = False
+    assert np.array_equal(env.reset(seed=1)[0]["critic"][-16:], nominal)
+
+
+def test_asymmetric_actor_critic_shapes_and_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    from train import _sync_rollout_model
+
+    torch.manual_seed(0)
+    model = ActorCritic(ACTOR_OBS_DIM, 4, hidden=64, critic_obs_dim=CRITIC_OBS_DIM)
+    assert model.actor.net[0].weight.shape == (64, 30)
+    assert model.actor.mean.weight.shape == (4, 64)
+    assert model.critic[0].weight.shape == (64, 69)
+    assert model.critic[-1].weight.shape == (1, 64)
+    assert ActorCritic(ACTOR_OBS_DIM, 4, hidden=64).critic[0].in_features == 30
+
+    actor_x, critic_x = torch.randn(5, ACTOR_OBS_DIM), torch.randn(5, CRITIC_OBS_DIM)
+    with torch.no_grad():
+        action, logp, ent, val = model.get_action_and_value(actor_x, critic_x)
+        assert action.shape == (5, 4)
+        assert logp.shape == ent.shape == val.shape == (5,)
+        assert torch.equal(model.value(critic_x), val)
+
+        _, logp2, ent2, val2 = model.get_action_and_value(actor_x, torch.randn(5, CRITIC_OBS_DIM), action)
+        assert torch.equal(logp2, logp) and torch.equal(ent2, ent)
+        assert not torch.allclose(val2, val)
+
+        mirror = ActorCritic(ACTOR_OBS_DIM, 4, hidden=64, critic_obs_dim=CRITIC_OBS_DIM)
+        _sync_rollout_model(mirror, model)
+        assert not mirror.training
+        _, m_logp, _, m_val = mirror.get_action_and_value(actor_x, critic_x, action)
+        assert torch.equal(m_logp, logp) and torch.equal(m_val, val)
+
+
+def _fresh_state(actor_dim: int = ACTOR_OBS_DIM) -> tuple:
+    model = ActorCritic(actor_dim, 4, hidden=16, critic_obs_dim=CRITIC_OBS_DIM)
+    opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+    return model, opt, RunningObsNorm(actor_dim), RunningObsNorm(CRITIC_OBS_DIM)
+
+
+def _save_ckpt(path: Path, actor_dim: int = ACTOR_OBS_DIM) -> ActorCritic:
+    """Checkpoint with deliberately different actor and critic normalizer statistics."""
+    model, opt, actor_norm, critic_norm = _fresh_state(actor_dim)
+    actor_norm.mean[:], actor_norm.var[:], actor_norm.count = 2.5, 9.0, 1e6
+    critic_norm.mean[:], critic_norm.var[:], critic_norm.count = -1.5, 4.0, 2e6
+    save_checkpoint(
+        path, model, opt, actor_norm, critic_norm, actor_dim, CRITIC_OBS_DIM, 4,
+        {"hidden": 16}, 64, (1.0, 0.0, 2.0),
+    )
+    return model
+
+
+def test_resume_restores_weights_and_separate_normalizers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    from train import PPOConfig, train
+
+    src, out = tmp_path / "src.pt", tmp_path / "resumed.pt"
+    saved = _save_ckpt(src)
+    stats = (("", 30, 2.5, 9.0, 1e6), ("critic_", 69, -1.5, 4.0, 2e6))
+
+    model, opt, actor_norm, critic_norm = _fresh_state()
+    restored = load_resume_checkpoint(src, model, opt, actor_norm, critic_norm, "cpu")
+    assert restored == (64, (1.0, 0.0, 2.0))
+    for norm, (_, dim, mean, var, count) in zip((actor_norm, critic_norm), stats):
+        assert norm.mean.shape == (dim,) and norm.mean.dtype == np.float64
+        assert np.all(norm.mean == mean) and np.all(norm.var == var) and norm.count == count
+    for key, weight in saved.state_dict().items():
+        assert torch.equal(model.state_dict()[key], weight)
+
+    actor, mean, std = load_actor(src)
+    assert not actor.training and mean.dtype == std.dtype == np.float32
+    assert np.all(mean == 2.5) and np.all(std == 3.0)
+    for key, weight in saved.actor.state_dict().items():
+        assert torch.equal(actor.state_dict()[key], weight)
+
+    # No steps remain, so the trainer only folds the reset observation into each normalizer.
+    train(PPOConfig(resume=str(src), out=str(out), total_steps=64, hidden=16, eval_every=0, device="cpu"))
+    dst = torch.load(out, map_location="cpu", weights_only=True)
+    _assert_asymmetric_payload(dst)
+    assert dst["global_step"] == 64 and dst["best_score"] == [1.0, 0.0, 2.0]
+    for prefix, dim, mean, var, count in stats:
+        torch.testing.assert_close(dst[f"{prefix}obs_mean"], torch.full((dim,), mean), rtol=0, atol=1e-3)
+        torch.testing.assert_close(dst[f"{prefix}obs_var"], torch.full((dim,), var), rtol=0, atol=1e-2)
+        assert dst[f"{prefix}obs_count"] == pytest.approx(count + 1)
+    for key, weight in saved.critic.state_dict().items():
+        assert torch.equal(dst["critic_state_dict"][key], weight)
+
+
+def test_best_checkpoint_ranks_pins_then_strike_then_return(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    import train as train_script
+
+    # Each evaluation is (det_ret, touch, legal, pins, strike).
+    results = iter([
+        (10.0, 1.0, 1.0, 1.0, 0.0),  # first evaluation is the best so far
+        (50.0, 1.0, 1.0, 0.5, 0.5),  # higher return and strike rate, but fewer pins
+        (-5.0, 1.0, 1.0, 1.0, 0.2),  # pins tie, higher strike rate wins despite lower return
+        (-4.0, 1.0, 1.0, 1.0, 0.2),  # pins and strike rate tie, higher return wins
+        (-4.0, 1.0, 1.0, 1.0, 0.2),  # exact tie
+    ])
+    monkeypatch.setattr(train_script, "_evaluate_greedy", lambda *_: next(results))
+    best_saves: list[tuple] = []
+    real_save = train_script.save_checkpoint
+
+    def spy(path: Path, *args: object) -> None:
+        if path.name == "ppo_best.pt":
+            best_saves.append(args[-2:])  # (global_step, best_score)
+        real_save(path, *args)
+
+    monkeypatch.setattr(train_script, "save_checkpoint", spy)
+    cfg = train_script.PPOConfig(
+        out=str(tmp_path / "ppo.pt"), total_steps=320, rollout_steps=64, epochs=1, batch_size=32,
+        eval_every=64, save_every=0, hidden=16, device="cpu",
+    )
+    train_script.train(cfg)
+    assert best_saves == [(64, (1.0, 0.0, 10.0)), (192, (1.0, 0.2, -5.0)), (256, (1.0, 0.2, -4.0))]
+    final = torch.load(cfg.out, map_location="cpu", weights_only=True)
+    assert final["best_score"] == [1.0, 0.2, -4.0]
+
+    # The best score survives resume: fewer pins never replaces it.
+    results = iter([(100.0, 1.0, 1.0, 0.9, 0.9)])
+    best_saves.clear()
+    train_script.train(replace(cfg, resume=str(tmp_path / "ppo_best.pt")))
+    assert best_saves == []
+
+
+@pytest.mark.parametrize("version", [None, 1])
+def test_checkpoint_loaders_reject_other_obs_layouts(tmp_path: Path, version: int | None) -> None:
+    path = tmp_path / "ckpt.pt"
+    _save_ckpt(path)
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    payload.pop("obs_layout_version")
+    if version is not None:
+        payload["obs_layout_version"] = version
+    torch.save(payload, path)
+
+    with pytest.raises(ValueError, match="obs_layout_version"):
+        load_actor(path)
+    with pytest.raises(ValueError, match="obs_layout_version"):
+        load_resume_checkpoint(path, *_fresh_state(), "cpu")
+
+
+def test_checkpoint_loaders_validate_dims_stats_and_best_score(tmp_path: Path) -> None:
+    path = tmp_path / "ckpt.pt"
+    _save_ckpt(path)
+    good = torch.load(path, map_location="cpu", weights_only=True)
+
+    def corrupt(**changes: object) -> Path:
+        torch.save({**good, **changes}, path)
+        return path
+
+    nan = float("nan")
+    for changes in (
+        {"obs_std": torch.zeros(30)},
+        {"obs_std": torch.full((30,), nan)},
+        {"obs_mean": torch.full((30,), nan)},
+        {"obs_mean": torch.zeros(29)},
+    ):
+        with pytest.raises(ValueError, match="obs_mean/obs_std"):
+            load_actor(corrupt(**changes))
+
+    model, opt, actor_norm, critic_norm = _fresh_state()
+    before = {k: v.clone() for k, v in model.state_dict().items()}
+    for changes in (
+        {"obs_dim": 29},
+        {"critic_obs_dim": 53},
+        {"obs_var": torch.full((30,), nan)},
+        {"critic_obs_mean": torch.zeros(30)},
+        {"critic_obs_var": torch.full((69,), float("inf"))},
+        {"critic_obs_count": nan},
+    ):
+        with pytest.raises(ValueError, match="Cannot resume"):
+            load_resume_checkpoint(corrupt(**changes), model, opt, actor_norm, critic_norm, "cpu")
+    # Rejected checkpoints leave the model and both normalizers untouched.
+    assert all(torch.equal(model.state_dict()[k], v) for k, v in before.items())
+    assert np.all(actor_norm.mean == 0.0) and np.all(critic_norm.mean == 0.0)
+
+    unset = (-float("inf"),) * 3
+    for best in (None, 5.0, [1.0, 2.0], [1.0, nan, 2.0], ["a", "b", "c"]):
+        assert load_resume_checkpoint(corrupt(best_score=best), *_fresh_state(), "cpu")[1] == unset
+    del good["best_score"]
+    assert load_resume_checkpoint(corrupt(), *_fresh_state(), "cpu")[1] == unset
+
+
+def test_eval_rejects_wrong_actor_dim_before_viewer_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    import eval as eval_script
+
+    wide = tmp_path / "wide.pt"
+    _save_ckpt(wide, actor_dim=CRITIC_OBS_DIM)
+    # Any viewer import would now fail with ImportError instead of the expected ValueError.
+    monkeypatch.setitem(sys.modules, "mujoco.viewer", None)
+    with pytest.raises(ValueError, match="actor observations"):
+        eval_script.evaluate(eval_script.parse_args(["--checkpoint", str(wide), "--gui"]))

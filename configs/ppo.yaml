@@ -1,6 +1,6 @@
 # PPO hyperparameters
 
-total_steps: 100000
+total_steps: 500000
 rollout_steps: 1024
 epochs: 4
 batch_size: 128
@@ -16,8 +16,8 @@ hidden: 128
 seed: 0
 out: checkpoints/ppo.pt
 device: auto
-save_every: 20000
+save_every: 50000
 num_envs: 4
-eval_every: 10000
-eval_episodes: 10
+eval_every: 25000
+eval_episodes: 50
 dr: true

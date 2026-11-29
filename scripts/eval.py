@@ -4,17 +4,13 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from pathlib import Path
-import sys
 import time
 
 import numpy as np
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from train import Actor  # noqa: E402
-
-from so101_bowling import SO101BowlingEnv  # noqa: E402
+from so101_bowling import SO101BowlingEnv
+from so101_bowling.policy import load_actor
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -40,25 +36,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-def _load_policy(ckpt_path: str | Path) -> tuple[Actor, np.ndarray, np.ndarray]:
-    ckpt = torch.load(Path(ckpt_path), map_location="cpu", weights_only=True)
-    hidden = int(ckpt.get("args", {}).get("hidden", 128))
-    actor = Actor(int(ckpt["obs_dim"]), int(ckpt["act_dim"]), hidden=hidden)
-    actor.load_state_dict(ckpt["actor_state_dict"], strict=True)
-    actor.eval()
-    mean = ckpt["obs_mean"].numpy().astype(np.float32)
-    std = ckpt["obs_std"].numpy().astype(np.float32)
-    return actor, mean, std
-
-
 def evaluate(args: argparse.Namespace) -> dict[str, object]:
     use_random = args.random or args.checkpoint is None
     actor = obs_mean = obs_std = None
     if not use_random:
-        actor, obs_mean, obs_std = _load_policy(args.checkpoint)
+        actor, obs_mean, obs_std = load_actor(args.checkpoint)
 
     rng = np.random.default_rng(args.seed)
     env = SO101BowlingEnv(seed=args.seed, dr=args.dr)
+    if not use_random:
+        env_obs_dim = env.observation_space["actor"].shape[0]
+        if obs_mean.shape != (env_obs_dim,):
+            raise ValueError(
+                f"Checkpoint expects {obs_mean.shape[0]}D actor observations, but the env returns {env_obs_dim}D"
+            )
     viewer = None
     if args.gui:
         import mujoco.viewer
@@ -84,7 +75,7 @@ def evaluate(args: argparse.Namespace) -> dict[str, object]:
                     act = rng.uniform(-1.0, 1.0, size=env.action_space.shape).astype(np.float32)
                 else:
                     assert actor is not None and obs_mean is not None and obs_std is not None
-                    norm_obs = np.clip((obs - obs_mean) / obs_std, -10.0, 10.0).astype(np.float32)
+                    norm_obs = np.clip((obs["actor"] - obs_mean) / obs_std, -10.0, 10.0).astype(np.float32)
                     with torch.no_grad():
                         dist = actor.dist(torch.from_numpy(norm_obs).unsqueeze(0))
                         raw = dist.sample() if args.stochastic else dist.mean

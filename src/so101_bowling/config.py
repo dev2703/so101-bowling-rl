@@ -154,7 +154,7 @@ class RewardConfig:
 
 @dataclass(frozen=True)
 class DRConfig:
-    """Per-episode physics and servo domain randomization ranges, plus joint-reading noise."""
+    """Per-episode physics and servo domain randomization ranges, plus joint-position reading noise."""
 
     enabled: bool = True
     ball_spawn_dx: float = 0.03
@@ -172,7 +172,6 @@ class DRConfig:
     joint_kp_scale: tuple[float, float] = (0.7, 1.3)
     joint_damping_scale: tuple[float, float] = (0.7, 1.4)
     joint_qpos_noise_std: float = 0.005
-    joint_qvel_noise_std: float = 0.05
 
 
 @dataclass(frozen=True)
