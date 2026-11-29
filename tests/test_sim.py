@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +12,7 @@ import pytest
 import torch
 from gymnasium.utils.env_checker import check_env
 
-from so101_bowling import DeliveryPhase, DeliveryScorer, SO101BowlingEnv, ScorerConfig
+from so101_bowling import DeliveryPhase, DeliveryScorer, SO101BowlingEnv, ScorerConfig, load_config
 from so101_bowling.scorer import SubstepSnapshot
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -640,3 +641,174 @@ def test_eval_import_is_headless() -> None:
     subprocess.run(
         [sys.executable, "-c", code, str(REPO_ROOT / "scripts")], capture_output=True, text=True, check=True
     )
+
+
+@pytest.mark.parametrize("alpha", [0.5, 1.0])
+def test_action_ema_integrates_previous_target_and_clamps_to_limits(alpha: float) -> None:
+    cfg = load_config()
+    env = SO101BowlingEnv(replace(cfg, robot=replace(cfg.robot, action_ema_alpha=alpha)), dr=False)
+    env.reset(seed=0)
+    scale = env.max_action_rad
+    target = np.clip(env._home[:4], env.q_min, env.q_max)
+    assert np.array_equal(env._cmd_target, target)
+    smooth = np.zeros(4)
+    hit_limit = np.zeros(4, dtype=bool)
+    # Out-of-range commands drive pan and wrist into their limits, then reverse off them.
+    actions = [(3.0, 0.0, 0.0, 1.0)] * 30 + [(-1.0, 0.1, -0.1, -2.0)] * 5
+    for step, action in enumerate(actions):
+        smooth = alpha * np.clip(action, -1.0, 1.0) + (1.0 - alpha) * smooth
+        expected = np.clip(target + smooth * scale, env.q_min, env.q_max)
+        _, _, terminated, _, _ = env.step(np.array(action, dtype=np.float32))
+        assert not terminated
+        np.testing.assert_allclose(env._cmd_target, expected, rtol=0, atol=1e-7, err_msg=f"step {step}")
+        np.testing.assert_allclose(env._prev_delta, expected - target, rtol=0, atol=1e-7)
+        assert np.all((env._cmd_target >= env.q_min) & (env._cmd_target <= env.q_max))
+        assert np.all(np.abs(env._prev_delta / scale) <= 1.0 + 1e-9)
+        assert np.array_equal(env.data.ctrl[env.ids.active_actuator_ids], env._cmd_target)
+        hit_limit |= env._cmd_target == env.q_max
+        target = expected
+    assert hit_limit[0] and hit_limit[3]
+    assert np.all(target[[0, 3]] < env.q_max[[0, 3]])
+
+
+@pytest.mark.parametrize("delay", [0, 1, 2])
+def test_action_delay_queue_is_exact(delay: int) -> None:
+    cfg = load_config()
+    env = SO101BowlingEnv(replace(cfg, dr=replace(cfg.dr, action_delay_steps_range=(delay, delay))), dr=True)
+    env.reset(seed=0)
+    actuators = env.ids.active_actuator_ids
+    home = np.clip(env._home[:4], env.q_min, env.q_max)
+    assert np.array_equal(env.data.ctrl[actuators], home)
+    targets = []
+    for step in range(delay + 3):
+        _, _, terminated, _, _ = env.step(np.array((0.5, 0.0, 0.0, 0.0), dtype=np.float32))
+        assert not terminated
+        targets.append(env._cmd_target.copy())
+        expected = home if step < delay else targets[step - delay]
+        assert np.array_equal(env.data.ctrl[actuators], expected), step
+    assert not np.array_equal(targets[0], home)
+
+
+def _servo_params(env: SO101BowlingEnv) -> tuple[np.ndarray, ...]:
+    model = env.model
+    return tuple(a.copy() for a in (model.actuator_gainprm, model.actuator_biasprm, model.dof_damping))
+
+
+def test_dr_servo_dynamics_vary_reproduce_and_restore() -> None:
+    env = SO101BowlingEnv(dr=True)
+    aids, dofs = env.ids.active_actuator_ids, env.ids.active_qvel_addrs
+    nominal = _servo_params(SO101BowlingEnv(dr=False))
+
+    def sample(e: SO101BowlingEnv, seed: int) -> tuple[np.ndarray, ...]:
+        e.reset(seed=seed)
+        gain, bias, damping = _servo_params(e)
+        assert np.array_equal(gain[aids, 0], -bias[aids, 1])
+        return gain[aids, 0], bias[aids, 2], damping[dofs]
+
+    first = sample(env, 1)
+    other = sample(env, 999)
+    for again in (sample(env, 1), sample(SO101BowlingEnv(dr=True), 1)):
+        assert all(np.array_equal(a, b) for a, b in zip(first, again))
+    assert all(not np.allclose(a, b) for a, b in zip(first, other))
+
+    # Ratios to nominal stay in range, and bias damping shares its scale with joint damping.
+    gain0, bias0, damping0 = nominal
+    kp_s = first[0] / gain0[aids, 0]
+    damp_s = first[1] / bias0[aids, 2]
+    for scales, (lo, hi) in ((kp_s, env.cfg.dr.joint_kp_scale), (damp_s, env.cfg.dr.joint_damping_scale)):
+        assert np.all((scales >= lo) & (scales <= hi))
+    np.testing.assert_allclose(first[2] / damping0[dofs], damp_s)
+
+    env.dr_enabled = False
+    env.reset(seed=1)
+    for restored, expected in zip(_servo_params(env), nominal):
+        assert np.array_equal(restored, expected)
+
+
+def test_dr_joint_reading_noise_is_seeded_and_leaves_state_untouched() -> None:
+    env, twin = SO101BowlingEnv(dr=True), SO101BowlingEnv(dr=True)
+
+    def truth(e: SO101BowlingEnv) -> np.ndarray:
+        ids = e.ids
+        return np.concatenate((e.data.qpos[ids.active_qpos_addrs], e.data.qvel[ids.active_qvel_addrs]))
+
+    obs, twin_obs = env.reset(seed=3)[0], twin.reset(seed=3)[0]
+    action = np.array((0.2, 0.0, 0.0, 0.0), dtype=np.float32)
+    for _ in range(3):
+        assert np.array_equal(obs, twin_obs)
+        assert np.all(obs[:8] != truth(env).astype(np.float32))
+        std = np.repeat((env.cfg.dr.joint_qpos_noise_std, env.cfg.dr.joint_qvel_noise_std), 4)
+        assert np.all(np.abs(obs[:8] - truth(env)) < 6.0 * std)
+        obs, twin_obs = env.step(action)[0], twin.step(action)[0]
+
+    qpos, qvel = env.data.qpos.copy(), env.data.qvel.copy()
+    env._observation()
+    assert np.array_equal(env.data.qpos, qpos) and np.array_equal(env.data.qvel, qvel)
+
+    clean = SO101BowlingEnv(dr=False)
+    obs = clean.reset(seed=3)[0]
+    assert np.array_equal(obs[:8], truth(clean).astype(np.float32))
+    obs = clean.step(action)[0]
+    assert np.array_equal(obs[:8], truth(clean).astype(np.float32))
+
+
+@pytest.mark.parametrize(
+    ("section", "name", "value"),
+    [
+        ("robot", "action_ema_alpha", 0.0),
+        ("robot", "action_ema_alpha", -0.5),
+        ("robot", "action_ema_alpha", 1.5),
+        ("robot", "action_ema_alpha", True),
+        ("robot", "action_ema_alpha", float("inf")),
+        ("robot", "action_ema_alpha", float("nan")),
+        ("dr", "action_delay_steps_range", (-1, 1)),
+        ("dr", "action_delay_steps_range", (2, 1)),
+        ("dr", "action_delay_steps_range", (0, 1.5)),
+        ("dr", "action_delay_steps_range", (False, True)),
+        ("dr", "action_delay_steps_range", (0, 1, 2)),
+        ("dr", "action_delay_steps_range", [0, 2]),
+        ("dr", "joint_kp_scale", (0.0, 1.0)),
+        ("dr", "joint_kp_scale", (1.3, 0.7)),
+        ("dr", "joint_kp_scale", ()),
+        ("dr", "joint_kp_scale", [0.7, 1.3]),
+        ("dr", "joint_kp_scale", (True, 1.4)),
+        ("dr", "joint_kp_scale", (1.0, float("inf"))),
+        ("dr", "joint_damping_scale", (-1.0, 1.0)),
+        ("dr", "joint_damping_scale", (1.4, 0.7)),
+        ("dr", "joint_damping_scale", (float("nan"), 1.0)),
+        ("dr", "joint_qpos_noise_std", -0.001),
+        ("dr", "joint_qpos_noise_std", True),
+        ("dr", "joint_qpos_noise_std", False),
+        ("dr", "joint_qpos_noise_std", float("inf")),
+        ("dr", "joint_qpos_noise_std", float("nan")),
+        ("dr", "joint_qvel_noise_std", -0.001),
+        ("dr", "joint_qvel_noise_std", True),
+        ("dr", "joint_qvel_noise_std", float("inf")),
+    ],
+)
+def test_env_rejects_invalid_servo_config(section: str, name: str, value: object) -> None:
+    cfg = load_config()
+    bad = replace(cfg, **{section: replace(getattr(cfg, section), **{name: value})})
+    with pytest.raises(ValueError, match=name):
+        SO101BowlingEnv(bad)
+
+
+@pytest.mark.parametrize("delay", [0, 2])
+def test_reset_clips_out_of_bounds_home_ctrl_to_cmd_target(delay: int) -> None:
+    cfg = load_config()
+    oob_home = {**cfg.robot.home_qpos, "shoulder_pan": 3.0, "wrist_flex": -3.0}
+    env = SO101BowlingEnv(
+        replace(
+            cfg,
+            robot=replace(cfg.robot, home_qpos=oob_home),
+            dr=replace(cfg.dr, action_delay_steps_range=(delay, delay)),
+        ),
+        dr=True,
+    )
+    env.reset(seed=0)
+    actuators = env.ids.active_actuator_ids
+    np.testing.assert_array_equal(env.data.ctrl[actuators], env._cmd_target)
+    zero = np.zeros(4, dtype=np.float32)
+    env.step(zero)
+    np.testing.assert_array_equal(env.data.ctrl[actuators], env._cmd_target)
+    np.testing.assert_array_equal(env._prev_delta, np.zeros(4))

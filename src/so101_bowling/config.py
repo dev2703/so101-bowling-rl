@@ -52,6 +52,7 @@ class RobotConfig:
     control_hz: float = 20.0
     physics_dt: float = 0.002
     max_action_rad: float = 0.08
+    action_ema_alpha: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -153,7 +154,7 @@ class RewardConfig:
 
 @dataclass(frozen=True)
 class DRConfig:
-    """Per-episode physics domain randomization ranges."""
+    """Per-episode physics and servo domain randomization ranges, plus joint-reading noise."""
 
     enabled: bool = True
     ball_spawn_dx: float = 0.03
@@ -167,6 +168,11 @@ class DRConfig:
     pad_roll_friction_scale: tuple[float, float] = (0.6, 1.8)
     desk_roll_friction_scale: tuple[float, float] = (0.6, 1.8)
     slide_friction_scale: tuple[float, float] = (0.7, 1.4)
+    action_delay_steps_range: tuple[int, int] = (0, 2)
+    joint_kp_scale: tuple[float, float] = (0.7, 1.3)
+    joint_damping_scale: tuple[float, float] = (0.7, 1.4)
+    joint_qpos_noise_std: float = 0.005
+    joint_qvel_noise_std: float = 0.05
 
 
 @dataclass(frozen=True)

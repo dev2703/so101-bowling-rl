@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import asdict, replace
 import math
 
@@ -35,6 +36,14 @@ _EMPTY_PIN_PIN = np.zeros((3, 3), dtype=bool)
 _EMPTY_PIN_PIN.setflags(write=False)
 
 
+def _is_finite_real(v: object) -> bool:
+    return (
+        isinstance(v, (int, float, np.integer, np.floating))
+        and not isinstance(v, (bool, np.bool_))
+        and math.isfinite(float(v))
+    )
+
+
 class SO101BowlingEnv(gym.Env):
     """4-DOF continuous-control MuJoCo environment returning a 53D float32 state vector."""
 
@@ -55,6 +64,32 @@ class SO101BowlingEnv(gym.Env):
         self._initial_seed = seed
         self._needs_reset = True
 
+        alpha = self.cfg.robot.action_ema_alpha
+        if not (_is_finite_real(alpha) and 0.0 < float(alpha) <= 1.0):
+            raise ValueError(f"action_ema_alpha must be a finite number in (0, 1], got {alpha!r}")
+        self.action_ema_alpha = float(alpha)
+        delay = self.cfg.dr.action_delay_steps_range
+        if not (
+            isinstance(delay, tuple)
+            and len(delay) == 2
+            and all(isinstance(v, int) and not isinstance(v, bool) for v in delay)
+            and 0 <= delay[0] <= delay[1]
+        ):
+            raise ValueError(f"action_delay_steps_range must be ints with 0 <= lo <= hi, got {delay!r}")
+        for name in ("joint_kp_scale", "joint_damping_scale"):
+            pair = getattr(self.cfg.dr, name)
+            if not (
+                isinstance(pair, tuple)
+                and len(pair) == 2
+                and all(_is_finite_real(v) for v in pair)
+                and 0.0 < float(pair[0]) <= float(pair[1])
+            ):
+                raise ValueError(f"{name} must be two finite numbers with 0 < lo <= hi, got {pair!r}")
+        for name in ("joint_qpos_noise_std", "joint_qvel_noise_std"):
+            std = getattr(self.cfg.dr, name)
+            if not (_is_finite_real(std) and float(std) >= 0.0):
+                raise ValueError(f"{name} must be a finite number >= 0, got {std!r}")
+
         self.model = mujoco.MjModel.from_xml_string(build_scene_xml(self.cfg))
         self.data = mujoco.MjData(self.model)
         self.ids = ids = get_scene_entity_ids(self.model)
@@ -63,6 +98,7 @@ class SO101BowlingEnv(gym.Env):
         self.q_min, self.q_max = np.asarray([limits[name] for name in ACTIVE_JOINTS]).T
         self.max_action_rad = self.cfg.robot.max_action_rad
         self._home = np.asarray([self.cfg.robot.home_qpos[name] for name in ALL_JOINTS])
+        self._active_home = np.clip(self._home[: len(ACTIVE_JOINTS)], self.q_min, self.q_max)
         self._held_home = np.asarray([self.cfg.robot.home_qpos[name] for name in HELD_JOINTS])
         self._all_qpos_addrs = self.model.jnt_qposadr[ids.all_joint_ids]
 
@@ -86,6 +122,9 @@ class SO101BowlingEnv(gym.Env):
         self._nom_body_inertia = self.model.body_inertia.copy()
         self._nom_pair_friction = self.model.pair_friction.copy()
         self._nom_geom_friction = self.model.geom_friction.copy()
+        self._nom_actuator_gainprm = self.model.actuator_gainprm.copy()
+        self._nom_actuator_biasprm = self.model.actuator_biasprm.copy()
+        self._nom_dof_damping = self.model.dof_damping.copy()
 
         self.substeps = round(1.0 / (self.cfg.robot.control_hz * self.cfg.robot.physics_dt))
         self._control_dt = self.substeps * self.cfg.robot.physics_dt
@@ -146,7 +185,7 @@ class SO101BowlingEnv(gym.Env):
         mujoco.mj_setConst(self.model, self.data)
         mujoco.mj_resetData(self.model, self.data)
         self.data.qpos[self._all_qpos_addrs] = self._home
-        self._hold(self._home[: len(ACTIVE_JOINTS)])
+        self._hold(self._active_home)
         if self.dr_enabled:
             self._randomize_positions()
         mujoco.mj_forward(self.model, self.data)
@@ -161,7 +200,12 @@ class SO101BowlingEnv(gym.Env):
             snap.ball_pos, snap.pin_positions, snap.pin_up_vectors, paddle_init_pos=snap.paddle_pos
         )
         self._step_count = 0
-        self._prev_delta = np.zeros(len(ACTIVE_JOINTS))
+        self._cmd_target = self._active_home.copy()
+        self._smooth_action = np.zeros(len(ACTIVE_JOINTS), dtype=np.float64)
+        self._prev_delta = np.zeros(len(ACTIVE_JOINTS), dtype=np.float64)
+        lo, hi = self.cfg.dr.action_delay_steps_range
+        self._action_delay = int(self.np_random.integers(lo, hi + 1)) if self.dr_enabled else 0
+        self._target_queue = deque(self._cmd_target.copy() for _ in range(self._action_delay))
         self._needs_reset = False
         return self._observation(), {}
 
@@ -170,9 +214,12 @@ class SO101BowlingEnv(gym.Env):
         self.model.body_inertia[:] = self._nom_body_inertia
         self.model.pair_friction[:] = self._nom_pair_friction
         self.model.geom_friction[:] = self._nom_geom_friction
+        self.model.actuator_gainprm[:] = self._nom_actuator_gainprm
+        self.model.actuator_biasprm[:] = self._nom_actuator_biasprm
+        self.model.dof_damping[:] = self._nom_dof_damping
 
     def _randomize_model(self) -> None:
-        """Sample ball/pin masses (inertia scaled to match) and contact friction."""
+        """Sample ball/pin masses (inertia scaled to match), contact friction, and servo gains."""
         model, dr, ids, rng = self.model, self.cfg.dr, self.ids, self.np_random
         mass_ranges = [dr.ball_mass_range] + [dr.pin_mass_range] * len(ids.pin_body_ids)
         for bid, mass_range in zip((ids.ball_body_id, *ids.pin_body_ids), mass_ranges):
@@ -190,6 +237,15 @@ class SO101BowlingEnv(gym.Env):
         model.geom_friction[self._pad_geoms, 2] *= pad_roll_s
         model.geom_friction[self._desk_geoms, 0] *= slide_s
         model.geom_friction[self._desk_geoms, 2] *= desk_roll_s
+
+        for aid, dof in zip(ids.active_actuator_ids, ids.active_qvel_addrs):
+            kp_s = float(rng.uniform(*dr.joint_kp_scale))
+            damp_s = float(rng.uniform(*dr.joint_damping_scale))
+            model.actuator_gainprm[aid, 0] *= kp_s
+            # Position bias must mirror the gain, or the servo settles away from its target.
+            model.actuator_biasprm[aid, 1] *= kp_s
+            model.actuator_biasprm[aid, 2] *= damp_s
+            model.dof_damping[dof] *= damp_s
 
     def _randomize_positions(self) -> None:
         """Jitter the ball spawn, shift the whole pin rack, and jitter each pin."""
@@ -242,11 +298,17 @@ class SO101BowlingEnv(gym.Env):
         if action.shape != self.action_space.shape or not np.isfinite(action).all():
             raise ValueError("Expected 4 finite action values")
 
-        q_meas = self.data.qpos[self.ids.active_qpos_addrs]
+        raw_act = np.clip(action, -1.0, 1.0)
+        alpha = self.action_ema_alpha
+        self._smooth_action = alpha * raw_act + (1.0 - alpha) * self._smooth_action
         scale = self.max_action_rad
-        target = np.clip(q_meas + np.clip(action, -1.0, 1.0) * scale, self.q_min, self.q_max)
-        self._hold(target)
-        applied_delta = target - q_meas
+        next_target = np.clip(self._cmd_target + self._smooth_action * scale, self.q_min, self.q_max)
+        applied_delta = next_target - self._cmd_target
+        self._cmd_target = next_target
+
+        self._target_queue.append(next_target.copy())
+        ctrl_target = self._target_queue.popleft()
+        self._hold(ctrl_target)
 
         for _ in range(self.substeps):
             snap = self._advance()
@@ -369,8 +431,12 @@ class SO101BowlingEnv(gym.Env):
 
     def _observation(self) -> np.ndarray:
         snap, ids = self._last_snapshot, self.ids
-        q = self.data.qpos[ids.active_qpos_addrs]
-        qd = self.data.qvel[ids.active_qvel_addrs]
+        q = self.data.qpos[ids.active_qpos_addrs].copy()
+        qd = self.data.qvel[ids.active_qvel_addrs].copy()
+        if self.dr_enabled:
+            for reading, std in ((q, self.cfg.dr.joint_qpos_noise_std), (qd, self.cfg.dr.joint_qvel_noise_std)):
+                if std > 0:
+                    reading += self.np_random.normal(0.0, std, size=reading.shape)
         rack_xy = snap.pin_positions[:, :2].mean(axis=0)
         remaining = max(0.0, 1.0 - self._step_count * self._control_dt / self.delivery_timeout_s)
         return np.concatenate((
