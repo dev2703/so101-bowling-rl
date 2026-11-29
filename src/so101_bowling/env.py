@@ -29,8 +29,8 @@ from so101_bowling.scorer import (
     SubstepSnapshot,
 )
 
-OBS_LAYOUT_VERSION = 2
-ACTOR_OBS_DIM = 30  # only what a real robot can supply
+OBS_LAYOUT_VERSION = 3
+ACTOR_OBS_DIM = 37  # only what a real robot can supply
 CRITIC_OBS_DIM = 69  # noiseless privileged state, including the sampled DR parameters
 
 # Shared by every substep without a pin-pin contact; read-only so it cannot be mutated.
@@ -219,6 +219,9 @@ class SO101BowlingEnv(gym.Env):
         q_actor = self._read_actor_qpos()
         self._prev_q_obs = q_actor.copy()
         qd_actor = np.zeros(len(ACTIVE_JOINTS), dtype=np.float64)
+        self._init_ball_xy = snap.ball_pos[:2].copy()
+        self._prev_ball_pos = snap.ball_pos.copy()
+        self._last_ball_vel_actor = np.zeros(3, dtype=np.float64)
         return self._observation(q_actor, qd_actor), {}
 
     def _restore_nominal_model(self) -> None:
@@ -368,6 +371,9 @@ class SO101BowlingEnv(gym.Env):
         q_actor = self._read_actor_qpos()
         qd_actor = (q_actor - self._prev_q_obs) / self._control_dt
         self._prev_q_obs = q_actor.copy()
+        ball_pos = self._last_snapshot.ball_pos
+        self._last_ball_vel_actor = (ball_pos - self._prev_ball_pos) / self._control_dt
+        self._prev_ball_pos = ball_pos.copy()
         return self._observation(q_actor, qd_actor), float(reward), done, False, info
 
     def _advance(self) -> SubstepSnapshot:
@@ -454,8 +460,12 @@ class SO101BowlingEnv(gym.Env):
             q += self.np_random.normal(0.0, std, size=q.shape)
         return q
 
-    def _observation(self, q_actor: np.ndarray, qd_actor: np.ndarray) -> dict[str, np.ndarray]:
+    def _observation(
+        self, q_actor: np.ndarray, qd_actor: np.ndarray, ball_vel_actor: np.ndarray | None = None
+    ) -> dict[str, np.ndarray]:
         snap, ids = self._last_snapshot, self.ids
+        if ball_vel_actor is None:
+            ball_vel_actor = self._last_ball_vel_actor
         prev_delta = self._prev_delta / self.max_action_rad
         rack_to_ball = snap.pin_positions[:, :2].mean(axis=0) - snap.ball_pos[:2]
         remaining = max(0.0, 1.0 - self._step_count * self._control_dt / self.delivery_timeout_s)
@@ -465,7 +475,11 @@ class SO101BowlingEnv(gym.Env):
             prev_delta,
             snap.paddle_pos,
             snap.ball_pos,
-            snap.pin_positions.ravel(),
+            ball_vel_actor,
+            snap.ball_pos[:2] - self._init_ball_xy,
+            snap.ball_pos - snap.paddle_pos,
+            snap.pin_positions[:, :2].ravel(),
+            snap.pin_positions[0, :2] - snap.ball_pos[:2],
             rack_to_ball,
             (remaining,),
         )).astype(np.float32)

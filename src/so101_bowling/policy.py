@@ -44,7 +44,7 @@ class RunningObsNorm:
 
     @property
     def std(self) -> np.ndarray:
-        return np.sqrt(np.maximum(self.var, 1e-8))
+        return np.sqrt(np.maximum(self.var, 1e-6))
 
     def normalize(self, x: np.ndarray) -> np.ndarray:
         return np.clip((x - self.mean) / self.std, -10.0, 10.0).astype(np.float32)

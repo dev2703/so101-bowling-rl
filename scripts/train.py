@@ -35,7 +35,7 @@ class PPOConfig:
     gae_lambda: float = 0.95
     clip_coef: float = 0.2
     vf_coef: float = 0.5
-    ent_coef: float = 0.01
+    ent_coef: float = 0.005
     max_grad_norm: float = 0.5
     hidden: int = 128
     seed: int = 0
@@ -45,7 +45,7 @@ class PPOConfig:
     resume: str = ""
     num_envs: int = 1
     eval_every: int = 25_000
-    eval_episodes: int = 50
+    eval_episodes: int = 100
     dr: bool = True
 
 
@@ -132,7 +132,7 @@ def train(cfg: PPOConfig) -> Path:
         latest_path, best_path = _ckpt_siblings(out_path)
 
         global_step = 0
-        # (mean credited pins, strike rate, deterministic return), compared lexicographically.
+        # (strike rate, mean credited pins, deterministic return), compared lexicographically.
         best_score = (-float("inf"),) * 3
         if cfg.resume:
             global_step, best_score = load_resume_checkpoint(
@@ -266,7 +266,8 @@ def train(cfg: PPOConfig) -> Path:
 
                     opt.zero_grad(set_to_none=True)
                     loss.backward()
-                    nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                    nn.utils.clip_grad_norm_(model.actor.parameters(), cfg.max_grad_norm)
+                    nn.utils.clip_grad_norm_(model.critic.parameters(), cfg.max_grad_norm)
                     opt.step()
 
             if recent:
@@ -295,7 +296,7 @@ def train(cfg: PPOConfig) -> Path:
                     f"legal={e_leg:.2f} pins={e_pin:.2f} strike={e_str:.2f}",
                     flush=True,
                 )
-                eval_score = (e_pin, e_str, det_ret)
+                eval_score = (e_str, e_pin, det_ret)
                 if eval_score > best_score:
                     best_score = eval_score
                     save(best_path)

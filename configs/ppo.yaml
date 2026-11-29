@@ -10,14 +10,14 @@ gamma: 0.99
 gae_lambda: 0.95
 clip_coef: 0.2
 vf_coef: 0.5
-ent_coef: 0.01
+ent_coef: 0.005
 max_grad_norm: 0.5
 hidden: 128
 seed: 0
 out: checkpoints/ppo.pt
 device: auto
 save_every: 50000
-num_envs: 4
+num_envs: 8
 eval_every: 25000
-eval_episodes: 50
+eval_episodes: 100
 dr: true
