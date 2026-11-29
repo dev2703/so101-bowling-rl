@@ -30,11 +30,11 @@ pin:
   neck_radius: 0.01615
   base_radius: 0.0255
   foot_radius: 0.015
-  mass: 0.032
+  mass: 0.022
   positions:
     - [0.62, 0.0]
-    - [0.695, -0.044]
-    - [0.695, 0.044]
+    - [0.724, -0.060]
+    - [0.724, 0.060]
   body_rgba: [0.96, 0.94, 0.88, 1.0]
   stripe_rgba: [0.82, 0.12, 0.12, 1.0]
   mesh_dir: assets/bowling
@@ -107,7 +107,7 @@ dr:
   ball_spawn_dx: 0.03
   ball_spawn_dy: 0.05
   ball_mass_range: [0.030, 0.120]
-  pin_mass_range: [0.015, 0.060]
+  pin_mass_range: [0.012, 0.038]
   rack_shift_x: 0.04
   rack_shift_y: 0.08
   pin_pos_jitter: 0.008

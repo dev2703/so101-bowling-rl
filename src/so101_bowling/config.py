@@ -71,11 +71,11 @@ class PinConfig:
     neck_radius: float = 0.01615
     base_radius: float = 0.0255
     foot_radius: float = 0.015
-    mass: float = 0.032
+    mass: float = 0.022
     positions: tuple[tuple[float, float], ...] = (
         (0.62, 0.0),
-        (0.695, -0.044),
-        (0.695, 0.044),
+        (0.724, -0.060),
+        (0.724, 0.060),
     )
     body_rgba: tuple[float, float, float, float] = (0.96, 0.94, 0.88, 1.0)
     stripe_rgba: tuple[float, float, float, float] = (0.82, 0.12, 0.12, 1.0)
@@ -160,7 +160,7 @@ class DRConfig:
     ball_spawn_dx: float = 0.03
     ball_spawn_dy: float = 0.05
     ball_mass_range: tuple[float, float] = (0.030, 0.120)
-    pin_mass_range: tuple[float, float] = (0.015, 0.060)
+    pin_mass_range: tuple[float, float] = (0.012, 0.038)
     rack_shift_x: float = 0.04
     rack_shift_y: float = 0.08
     pin_pos_jitter: float = 0.008

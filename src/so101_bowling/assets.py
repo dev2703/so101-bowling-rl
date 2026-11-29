@@ -151,6 +151,9 @@ def build_scene_xml(cfg: WorkspaceConfig, project_root: str | Path | None = None
     for geom in mj.findall(".//geom[@class='collision']"):
         geom.attrib.pop("material", None)
         geom.set("rgba", "0 0 0 0")
+        geom.set("priority", "1")
+        geom.set("friction", "0.30 0.005 0.0001")
+        geom.set("solref", "0.005 1")
 
     plastic_str, servo_str = _fmt(cfg.robot.plastic_rgba), _fmt(cfg.robot.servo_rgba)
     for mat in mj.findall("./asset/material"):
@@ -227,8 +230,8 @@ def build_scene_xml(cfg: WorkspaceConfig, project_root: str | Path | None = None
             worldbody, "geom", name=name, type="box",
             pos=f"{0.5*(x0+x1):.6g} {0.5*(y0+y1):.6g} {-0.5*dt:.6g}",
             size=f"{0.5*(x1-x0):.6g} {0.5*(y1-y0):.6g} {0.5*dt:.6g}",
-            material="desk_mat", condim="6", friction=pin_fric,
-            priority="1", solref="0.02 1", contype="1", conaffinity="1",
+            material="desk_mat", condim="3", friction=pin_fric,
+            priority="1", solref="0.006 1", contype="1", conaffinity="1",
         )
 
     pad_hz = 0.5 * (dt + pt)
@@ -236,7 +239,7 @@ def build_scene_xml(cfg: WorkspaceConfig, project_root: str | Path | None = None
         worldbody, "geom", name="mousepad", type="box",
         pos=f"{0.5*(px0+px1):.6g} {0.5*(py0+py1):.6g} {pt - pad_hz:.6g}",
         size=f"{0.5*(px1-px0):.6g} {0.5*(py1-py0):.6g} {pad_hz:.6g}",
-        material="pad_mat", friction=pin_fric, priority="1", solref="0.02 1", contype="1", conaffinity="1",
+        material="pad_mat", friction=pin_fric, priority="1", solref="0.006 1", contype="1", conaffinity="1",
     )
 
     ramp_len = float(cfg.table.pad_ramp_length)
@@ -247,7 +250,7 @@ def build_scene_xml(cfg: WorkspaceConfig, project_root: str | Path | None = None
         pos=f"{px1 + 0.5*ramp_len - ramp_hz*math.sin(theta):.6g} {0.5*(py0+py1):.6g} {0.5*pt - ramp_hz*math.cos(theta):.6g}",
         euler=f"0 {theta:.6g} 0",
         size=f"{0.5*math.hypot(ramp_len, pt):.6g} {0.5*(py1-py0):.6g} {ramp_hz:.6g}",
-        material="pad_mat", priority="1", solref="0.02 1", contype="1", conaffinity="1",
+        material="pad_mat", friction=pin_fric, priority="1", solref="0.006 1", contype="1", conaffinity="1",
     )
 
     br, bm = float(cfg.ball.radius), float(cfg.ball.mass)
@@ -258,13 +261,13 @@ def build_scene_xml(cfg: WorkspaceConfig, project_root: str | Path | None = None
     ET.SubElement(ball_body, "inertial", pos="0 0 0", mass=f"{bm:.6g}", diaginertia=f"{b_i:.8g} {b_i:.8g} {b_i:.8g}")
     ET.SubElement(
         ball_body, "geom", name="ball_geom", type="sphere", size=f"{br:.6g}",
-        material="ball_mat", contype="1", conaffinity="1", solref="0.014 0.15", friction="0.12 0.005 0.0001",
+        material="ball_mat", contype="1", conaffinity="1", solref="0.004 0.45", friction="0.18 0.005 0.0001",
     )
 
     com_z, (ixx, iyy, izz) = compute_hollow_pin_inertial(cfg.pin.mass, cfg.pin)
     h, foot_r, belly_r, neck_r = float(cfg.pin.height), float(cfg.pin.foot_radius), float(cfg.pin.belly_radius), float(cfg.pin.neck_radius)
     head_r = min(1.42 * neck_r, 0.72 * belly_r)
-    pin_col = dict(rgba="0 0 0 0", group="3", contype="1", conaffinity="1", solref="0.014 0.15", friction="0.12 0.005 0.0001")
+    pin_col = dict(rgba="0 0 0 0", group="3", contype="1", conaffinity="1", solref="0.004 0.45", friction="0.18 0.005 0.0001")
 
     for idx, (px, py) in enumerate(cfg.pin.positions):
         pb = ET.SubElement(worldbody, "body", name=f"pin_{idx}", pos=f"{px:.6g} {py:.6g} 0")
@@ -291,7 +294,10 @@ def build_scene_xml(cfg: WorkspaceConfig, project_root: str | Path | None = None
         ("desk_left", desk_f),
         ("desk_right", desk_f),
     ):
-        ET.SubElement(contact, "pair", name=f"ball_{g2}_pair", geom1="ball_geom", geom2=g2, condim="6", friction=fric)
+        ET.SubElement(
+            contact, "pair", name=f"ball_{g2}_pair", geom1="ball_geom", geom2=g2,
+            condim="6", friction=fric, solref="0.006 1",
+        )
 
     return ET.tostring(mj, encoding="unicode")
 

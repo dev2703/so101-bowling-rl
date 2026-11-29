@@ -7,6 +7,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
+import mujoco
 import numpy as np
 import pytest
 import torch
@@ -503,6 +504,7 @@ def test_dr_pins_stay_upright_without_impact() -> None:
     for seed in range(100):
         env.reset(seed=seed)
         assert not env._last_snapshot.pin_pin_contacts.any(), seed
+        assert env.data.xpos[env.ids.pin_body_ids, 0].max() < env.cfg.table.desk_x_range[1] - env.cfg.pin.foot_radius, seed
     for seed in (*range(20), 74):
         env.reset(seed=seed)
         for _ in range(env.cfg.delivery.max_steps):
@@ -1178,3 +1180,37 @@ def test_eval_rejects_wrong_actor_dim_before_viewer_launch(
     monkeypatch.setitem(sys.modules, "mujoco.viewer", None)
     with pytest.raises(ValueError, match="actor observations"):
         eval_script.evaluate(eval_script.parse_args(["--checkpoint", str(wide), "--gui"]))
+
+
+def test_pin_rack_knockdown_and_contact_properties() -> None:
+    env = SO101BowlingEnv(dr=False)
+    m, d, ids = env.model, env.data, env.ids
+
+    for gid in ids.pusher_geom_ids:
+        assert m.geom_priority[gid] == 1
+        np.testing.assert_allclose(m.geom_solref[gid], [0.005, 1.0])
+        assert m.geom_friction[gid, 0] == pytest.approx(0.30)
+
+    belly_gid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "pin_0_col_belly")
+    for gid in (ids.ball_geom_id, belly_gid):
+        np.testing.assert_allclose(m.geom_solref[gid], [0.004, 0.45])
+        assert m.geom_friction[gid, 0] == pytest.approx(0.18)
+
+    desk_gid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "desk_front")
+    assert m.geom_condim[desk_gid] == 3
+    np.testing.assert_allclose(m.geom_solref[desk_gid], [0.006, 1.0])
+
+    for pid in (*ids.pad_pair_ids, *ids.desk_pair_ids):
+        np.testing.assert_allclose(m.pair_solref[pid], [0.006, 1.0])
+
+    ba, bv = ids.ball_joint_qpos_addr, ids.ball_joint_qvel_addr
+    for v, min_fallen in ((0.25, 1), (0.50, 3)):
+        env.reset(seed=0)
+        d.qpos[ba : ba + 3] = [0.48, 0.0, env.cfg.ball.radius]
+        d.qvel[bv : bv + 6] = [v, 0.0, 0.0, 0.0, v / env.cfg.ball.radius, 0.0]
+        mujoco.mj_forward(m, d)
+        for _ in range(1000):
+            mujoco.mj_step(m, d)
+        tilts = np.degrees(np.arccos(np.clip(d.xmat[ids.pin_body_ids, 8], -1.0, 1.0)))
+        fallen = int(np.sum((tilts > env.cfg.delivery.full_fall_tilt_deg) | (d.xpos[ids.pin_body_ids, 2] < env.cfg.delivery.off_table_z_m)))
+        assert fallen >= min_fallen, (v, fallen, tilts)
