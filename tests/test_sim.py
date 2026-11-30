@@ -36,17 +36,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _assert_asymmetric_payload(payload: dict) -> None:
-    assert payload["obs_layout_version"] == OBS_LAYOUT_VERSION == 2
-    assert payload["obs_dim"] == ACTOR_OBS_DIM == 30
+    assert payload["obs_layout_version"] == OBS_LAYOUT_VERSION == 3
+    assert payload["obs_dim"] == ACTOR_OBS_DIM == 37
     assert payload["critic_obs_dim"] == CRITIC_OBS_DIM == 69
     assert payload["act_dim"] == 4
-    for prefix, dim in (("", 30), ("critic_", 69)):
+    for prefix, dim in (("", 37), ("critic_", 69)):
         for name in ("mean", "std", "var"):
             stat = payload[f"{prefix}obs_{name}"]
             assert stat.shape == (dim,) and stat.dtype == torch.float32
         assert payload[f"{prefix}obs_count"] > 0
     assert len(payload["best_score"]) == 3
-    assert payload["actor_state_dict"]["net.0.weight"].shape[1] == 30
+    assert payload["actor_state_dict"]["net.0.weight"].shape[1] == 37
     assert payload["critic_state_dict"]["0.weight"].shape[1] == 69
 
 
@@ -112,7 +112,7 @@ def test_env_reset_step_and_determinism() -> None:
     obs1, info1 = env1.reset(seed=7)
     obs2, info2 = env2.reset(seed=7)
     assert info1 == {} and info2 == {}
-    shapes = {"actor": (30,), "critic": (69,)}
+    shapes = {"actor": (37,), "critic": (69,)}
     assert {k: space.shape for k, space in env1.observation_space.items()} == shapes
     for key, shape in shapes.items():
         assert obs1[key].shape == shape and obs1[key].dtype == np.float32
@@ -623,7 +623,7 @@ def test_vectorized_train_saves_deterministic_best(tmp_path: Path) -> None:
     assert "EVAL" in res_train.stdout
     best_payload = torch.load(best, map_location="cpu", weights_only=True)
     _assert_asymmetric_payload(best_payload)
-    pins, strike, det_ret = best_payload["best_score"]
+    strike, pins, det_ret = best_payload["best_score"]
     assert 0.0 <= pins <= 3.0 and 0.0 <= strike <= 1.0 and np.isfinite(det_ret)
 
     # A malformed best_score resets on resume, so deterministic eval replaces _best.pt.
@@ -889,6 +889,8 @@ def test_obs_layouts_and_actor_isolation_from_privileged_state() -> None:
     env = SO101BowlingEnv(dr=True)
     env.reset(seed=0)
     prev_q = env._prev_q_obs.copy()
+    init_ball_xy = env._init_ball_xy.copy()
+    prev_ball = env._prev_ball_pos.copy()
     obs = env.step(np.array((0.3, 0.2, -0.2, 0.1), dtype=np.float32))[0]
     ids, data = env.ids, env.data
     q_actor = env._prev_q_obs.copy()
@@ -897,12 +899,27 @@ def test_obs_layouts_and_actor_isolation_from_privileged_state() -> None:
     paddle = data.site_xpos[ids.gripper_site_id]
     ball = data.xpos[ids.ball_body_id]
     ball_vel = data.qvel[ids.ball_joint_qvel_addr : ids.ball_joint_qvel_addr + 3]
+    ball_vel_actor = (ball - prev_ball) / env._control_dt
+    ball_disp_xy = ball[:2] - init_ball_xy
+    ball_to_paddle = ball - paddle
     pins = data.xpos[ids.pin_body_ids]
+    head_to_ball = pins[0, :2] - ball[:2]
     rack_to_ball = pins[:, :2].mean(axis=0) - ball[:2]
     remaining = 1.0 - env._control_dt / env.delivery_timeout_s
 
     actor = np.concatenate((
-        q_actor, qd_actor, prev_delta, paddle, ball, pins.ravel(), rack_to_ball, [remaining],
+        q_actor,
+        qd_actor,
+        prev_delta,
+        paddle,
+        ball,
+        ball_vel_actor,
+        ball_disp_xy,
+        ball_to_paddle,
+        pins[:, :2].ravel(),
+        head_to_ball,
+        rack_to_ball,
+        [remaining],
     )).astype(np.float32)
     critic = np.concatenate((
         data.qpos[ids.active_qpos_addrs],
@@ -990,11 +1007,11 @@ def test_asymmetric_actor_critic_shapes_and_isolation(monkeypatch: pytest.Monkey
 
     torch.manual_seed(0)
     model = ActorCritic(ACTOR_OBS_DIM, 4, hidden=64, critic_obs_dim=CRITIC_OBS_DIM)
-    assert model.actor.net[0].weight.shape == (64, 30)
+    assert model.actor.net[0].weight.shape == (64, 37)
     assert model.actor.mean.weight.shape == (4, 64)
     assert model.critic[0].weight.shape == (64, 69)
     assert model.critic[-1].weight.shape == (1, 64)
-    assert ActorCritic(ACTOR_OBS_DIM, 4, hidden=64).critic[0].in_features == 30
+    assert ActorCritic(ACTOR_OBS_DIM, 4, hidden=64).critic[0].in_features == 37
 
     actor_x, critic_x = torch.randn(5, ACTOR_OBS_DIM), torch.randn(5, CRITIC_OBS_DIM)
     with torch.no_grad():
@@ -1040,7 +1057,7 @@ def test_resume_restores_weights_and_separate_normalizers(
 
     src, out = tmp_path / "src.pt", tmp_path / "resumed.pt"
     saved = _save_ckpt(src)
-    stats = (("", 30, 2.5, 9.0, 1e6), ("critic_", 69, -1.5, 4.0, 2e6))
+    stats = (("", 37, 2.5, 9.0, 1e6), ("critic_", 69, -1.5, 4.0, 2e6))
 
     model, opt, actor_norm, critic_norm = _fresh_state()
     restored = load_resume_checkpoint(src, model, opt, actor_norm, critic_norm, "cpu")
@@ -1058,7 +1075,11 @@ def test_resume_restores_weights_and_separate_normalizers(
         assert torch.equal(actor.state_dict()[key], weight)
 
     # No steps remain, so the trainer only folds the reset observation into each normalizer.
-    train(PPOConfig(resume=str(src), out=str(out), total_steps=64, hidden=16, eval_every=0, device="cpu"))
+    train(
+        PPOConfig(
+            resume=str(src), out=str(out), total_steps=64, rollout_steps=64, hidden=16, eval_every=0, device="cpu"
+        )
+    )
     dst = torch.load(out, map_location="cpu", weights_only=True)
     _assert_asymmetric_payload(dst)
     assert dst["global_step"] == 64 and dst["best_score"] == [1.0, 0.0, 2.0]
@@ -1070,19 +1091,19 @@ def test_resume_restores_weights_and_separate_normalizers(
         assert torch.equal(dst["critic_state_dict"][key], weight)
 
 
-def test_best_checkpoint_ranks_pins_then_strike_then_return(
+def test_best_checkpoint_ranks_strike_then_pins_then_return(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
     import train as train_script
 
-    # Each evaluation is (det_ret, touch, legal, pins, strike).
+    # Each evaluation is (det_ret, touch, legal, pins, strike); ranked by (strike, pins, det_ret).
     results = iter([
-        (10.0, 1.0, 1.0, 1.0, 0.0),  # first evaluation is the best so far
-        (50.0, 1.0, 1.0, 0.5, 0.5),  # higher return and strike rate, but fewer pins
-        (-5.0, 1.0, 1.0, 1.0, 0.2),  # pins tie, higher strike rate wins despite lower return
-        (-4.0, 1.0, 1.0, 1.0, 0.2),  # pins and strike rate tie, higher return wins
-        (-4.0, 1.0, 1.0, 1.0, 0.2),  # exact tie
+        (10.0, 1.0, 1.0, 1.0, 0.2),  # first evaluation is the best so far
+        (50.0, 1.0, 1.0, 3.0, 0.1),  # higher return and pins, but lower strike rate
+        (-5.0, 1.0, 1.0, 2.0, 0.2),  # strike ties, higher pins wins despite lower return
+        (-4.0, 1.0, 1.0, 2.0, 0.2),  # strike and pins tie, higher return wins
+        (-4.0, 1.0, 1.0, 2.0, 0.2),  # exact tie
     ])
     monkeypatch.setattr(train_script, "_evaluate_greedy", lambda *_: next(results))
     best_saves: list[tuple] = []
@@ -1099,18 +1120,18 @@ def test_best_checkpoint_ranks_pins_then_strike_then_return(
         eval_every=64, save_every=0, hidden=16, device="cpu",
     )
     train_script.train(cfg)
-    assert best_saves == [(64, (1.0, 0.0, 10.0)), (192, (1.0, 0.2, -5.0)), (256, (1.0, 0.2, -4.0))]
+    assert best_saves == [(64, (0.2, 1.0, 10.0)), (192, (0.2, 2.0, -5.0)), (256, (0.2, 2.0, -4.0))]
     final = torch.load(cfg.out, map_location="cpu", weights_only=True)
-    assert final["best_score"] == [1.0, 0.2, -4.0]
+    assert final["best_score"] == [0.2, 2.0, -4.0]
 
-    # The best score survives resume: fewer pins never replaces it.
-    results = iter([(100.0, 1.0, 1.0, 0.9, 0.9)])
+    # The best score survives resume: lower strike rate never replaces it.
+    results = iter([(100.0, 1.0, 1.0, 3.0, 0.1)])
     best_saves.clear()
     train_script.train(replace(cfg, resume=str(tmp_path / "ppo_best.pt")))
     assert best_saves == []
 
 
-@pytest.mark.parametrize("version", [None, 1])
+@pytest.mark.parametrize("version", [None, 1, 2])
 def test_checkpoint_loaders_reject_other_obs_layouts(tmp_path: Path, version: int | None) -> None:
     path = tmp_path / "ckpt.pt"
     _save_ckpt(path)
@@ -1137,10 +1158,10 @@ def test_checkpoint_loaders_validate_dims_stats_and_best_score(tmp_path: Path) -
 
     nan = float("nan")
     for changes in (
-        {"obs_std": torch.zeros(30)},
-        {"obs_std": torch.full((30,), nan)},
-        {"obs_mean": torch.full((30,), nan)},
-        {"obs_mean": torch.zeros(29)},
+        {"obs_std": torch.zeros(37)},
+        {"obs_std": torch.full((37,), nan)},
+        {"obs_mean": torch.full((37,), nan)},
+        {"obs_mean": torch.zeros(36)},
     ):
         with pytest.raises(ValueError, match="obs_mean/obs_std"):
             load_actor(corrupt(**changes))
@@ -1148,10 +1169,10 @@ def test_checkpoint_loaders_validate_dims_stats_and_best_score(tmp_path: Path) -
     model, opt, actor_norm, critic_norm = _fresh_state()
     before = {k: v.clone() for k, v in model.state_dict().items()}
     for changes in (
-        {"obs_dim": 29},
+        {"obs_dim": 36},
         {"critic_obs_dim": 53},
-        {"obs_var": torch.full((30,), nan)},
-        {"critic_obs_mean": torch.zeros(30)},
+        {"obs_var": torch.full((37,), nan)},
+        {"critic_obs_mean": torch.zeros(37)},
         {"critic_obs_var": torch.full((69,), float("inf"))},
         {"critic_obs_count": nan},
     ):
@@ -1214,3 +1235,131 @@ def test_pin_rack_knockdown_and_contact_properties() -> None:
         tilts = np.degrees(np.arccos(np.clip(d.xmat[ids.pin_body_ids, 8], -1.0, 1.0)))
         fallen = int(np.sum((tilts > env.cfg.delivery.full_fall_tilt_deg) | (d.xpos[ids.pin_body_ids, 2] < env.cfg.delivery.off_table_z_m)))
         assert fallen >= min_fallen, (v, fallen, tilts)
+
+
+def test_actor_kinematic_features_velocity_disp_and_purity() -> None:
+    env = SO101BowlingEnv(dr=False)
+    obs0, _ = env.reset(seed=0)
+    snap0 = env._last_snapshot
+    assert np.array_equal(obs0["actor"][18:21], np.zeros(3, dtype=np.float32))
+    assert np.array_equal(obs0["actor"][21:23], np.zeros(2, dtype=np.float32))
+    assert np.array_equal(obs0["actor"][23:26], (snap0.ball_pos - snap0.paddle_pos).astype(np.float32))
+    assert np.array_equal(obs0["actor"][26:32], snap0.pin_positions[:, :2].ravel().astype(np.float32))
+    assert np.array_equal(obs0["actor"][32:34], (snap0.pin_positions[0, :2] - snap0.ball_pos[:2]).astype(np.float32))
+    assert np.array_equal(
+        obs0["actor"][34:36], (snap0.pin_positions[:, :2].mean(axis=0) - snap0.ball_pos[:2]).astype(np.float32)
+    )
+
+    def assert_obs_pure() -> None:
+        q = env._prev_q_obs.copy()
+        qd = np.zeros(4, dtype=np.float64)
+        prev_ball = env._prev_ball_pos.copy()
+        last_vel = env._last_ball_vel_actor.copy()
+        qpos, qvel = env.data.qpos.copy(), env.data.qvel.copy()
+        a = env._observation(q, qd)
+        b = env._observation(q, qd)
+        assert all(np.array_equal(a[k], b[k]) for k in ("actor", "critic"))
+        assert np.array_equal(env._prev_ball_pos, prev_ball)
+        assert np.array_equal(env._last_ball_vel_actor, last_vel)
+        assert np.array_equal(env.data.qpos, qpos) and np.array_equal(env.data.qvel, qvel)
+
+    assert_obs_pure()
+
+    # Impart small ball velocity well within the 0.015 m pre-touch displacement threshold.
+    bv = env.ids.ball_joint_qvel_addr
+    env.data.qvel[bv : bv + 2] = [0.05, -0.02]
+    init_ball_xy = env._init_ball_xy.copy()
+    prev_ball_pos = env._prev_ball_pos.copy()
+    zero = np.zeros(4, dtype=np.float32)
+    for _ in range(4):
+        obs, _, terminated, _, _ = env.step(zero)
+        assert not terminated
+        snap = env._last_snapshot
+        ball_pos = snap.ball_pos
+        pins_xy = snap.pin_positions[:, :2]
+        assert np.array_equal(obs["actor"][18:21], ((ball_pos - prev_ball_pos) / env._control_dt).astype(np.float32))
+        assert np.array_equal(obs["actor"][21:23], (ball_pos[:2] - init_ball_xy).astype(np.float32))
+        assert np.array_equal(obs["actor"][23:26], (ball_pos - snap.paddle_pos).astype(np.float32))
+        assert np.array_equal(obs["actor"][26:32], pins_xy.ravel().astype(np.float32))
+        assert np.array_equal(obs["actor"][32:34], (pins_xy[0] - ball_pos[:2]).astype(np.float32))
+        assert np.array_equal(obs["actor"][34:36], (pins_xy.mean(axis=0) - ball_pos[:2]).astype(np.float32))
+        prev_ball_pos = ball_pos.copy()
+
+    assert np.any(obs["actor"][18:20] != 0.0)
+    assert np.any(obs["actor"][21:23] != 0.0)
+    assert_obs_pure()
+
+    obs_reset, _ = env.reset(seed=0)
+    assert np.array_equal(obs_reset["actor"][18:21], np.zeros(3, dtype=np.float32))
+    assert np.array_equal(obs_reset["actor"][21:23], np.zeros(2, dtype=np.float32))
+
+
+def test_separate_actor_critic_grad_clipping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    import train as train_script
+
+    def grad_norm(params) -> float:
+        sq = sum(float(p.grad.detach().pow(2).sum()) for p in params if p.grad is not None)
+        return float(np.sqrt(sq))
+
+    torch.manual_seed(0)
+    model = ActorCritic(ACTOR_OBS_DIM, 4, hidden=16, critic_obs_dim=CRITIC_OBS_DIM)
+    actor_x = torch.randn(16, ACTOR_OBS_DIM)
+    critic_x = torch.randn(16, CRITIC_OBS_DIM)
+    actions = torch.randn(16, 4)
+
+    _, logp, _, val = model.get_action_and_value(actor_x, critic_x, actions)
+    loss = -logp.mean() + 0.5 * ((val - 1000.0) ** 2).mean()
+    model.zero_grad()
+    loss.backward()
+    unclipped_actor = grad_norm(model.actor.parameters())
+    assert unclipped_actor > 0.0
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
+    joint_actor = grad_norm(model.actor.parameters())
+
+    _, logp2, _, val2 = model.get_action_and_value(actor_x, critic_x, actions)
+    loss2 = -logp2.mean() + 0.5 * ((val2 - 1000.0) ** 2).mean()
+    model.zero_grad()
+    loss2.backward()
+    torch.nn.utils.clip_grad_norm_(model.actor.parameters(), 0.5)
+    torch.nn.utils.clip_grad_norm_(model.critic.parameters(), 0.5)
+    sep_actor = grad_norm(model.actor.parameters())
+    sep_critic = grad_norm(model.critic.parameters())
+
+    assert sep_actor == pytest.approx(min(unclipped_actor, 0.5), rel=1e-5, abs=1e-6)
+    assert sep_critic == pytest.approx(0.5, rel=1e-5, abs=1e-6)
+    assert sep_actor > 10.0 * joint_actor
+
+    calls: list[tuple[frozenset[int], float]] = []
+    real_clip = train_script.nn.utils.clip_grad_norm_
+
+    def spy_clip(parameters, max_norm: float, *args: object, **kwargs: object):
+        params = list(parameters)
+        calls.append((frozenset(id(p) for p in params), float(max_norm)))
+        return real_clip(params, max_norm, *args, **kwargs)
+
+    monkeypatch.setattr(train_script.nn.utils, "clip_grad_norm_", spy_clip)
+    cfg = train_script.PPOConfig(
+        out=str(tmp_path / "ppo_clip.pt"),
+        total_steps=64,
+        rollout_steps=64,
+        batch_size=64,
+        hidden=16,
+        eval_every=0,
+        save_every=0,
+        num_envs=1,
+        device="cpu",
+    )
+    train_script.train(cfg)
+
+    assert len(calls) == 2 * cfg.epochs
+    actor_groups = {ids for ids, _ in calls[0::2]}
+    critic_groups = {ids for ids, _ in calls[1::2]}
+    assert len(actor_groups) == 1 and len(critic_groups) == 1
+    actor_ids = next(iter(actor_groups))
+    critic_ids = next(iter(critic_groups))
+    assert actor_ids.isdisjoint(critic_ids)
+    assert len(actor_ids) == 7 and len(critic_ids) == 6
+    assert all(max_norm == pytest.approx(cfg.max_grad_norm) for _, max_norm in calls)

@@ -51,7 +51,7 @@ class RobotConfig:
     servo_rgba: tuple[float, float, float, float] = (0.10, 0.10, 0.10, 1.0)
     control_hz: float = 20.0
     physics_dt: float = 0.002
-    max_action_rad: float = 0.08
+    max_action_rad: float = 0.15
     action_ema_alpha: float = 0.5
 
 
