@@ -11,6 +11,7 @@ import sys
 
 import numpy as np
 import pytest
+import torch
 
 from so101_bowling import SO101BowlingEnv
 from so101_bowling.config import (
@@ -21,6 +22,7 @@ from so101_bowling.config import (
     load_config,
     mjcf_to_hw,
 )
+from so101_bowling.policy import ActorCritic, RunningObsNorm, save_checkpoint
 
 _RUN_REAL_PATH = Path(__file__).resolve().parents[1] / "scripts" / "run_real.py"
 
@@ -260,19 +262,61 @@ def test_premotion_initial_limits_and_fault():
     assert arm_bad_fk.bus.disconnect_calls == [True]
 
 
-def test_dry_run_shadow(tmp_path: Path, monkeypatch):
-    code = run_real.main(["shadow", "--max-ticks", "40", "--out-dir", str(tmp_path)])
+def _make_synthetic_ckpt(
+    tmp_path: Path,
+    *,
+    max_action_rad: float | None = None,
+    action_ema_alpha: float | None = None,
+    name: str = "ckpt.pt",
+) -> Path:
+    ckpt_path = tmp_path / name
+    model = ActorCritic(37, 4, hidden=32)
+    opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+    actor_norm = RunningObsNorm(37)
+    critic_norm = RunningObsNorm(69)
+    cfg_dict: dict[str, object] = {"hidden": 32}
+    if max_action_rad is not None:
+        cfg_dict["max_action_rad"] = max_action_rad
+    if action_ema_alpha is not None:
+        cfg_dict["action_ema_alpha"] = action_ema_alpha
+    save_checkpoint(ckpt_path, model, opt, actor_norm, critic_norm, 37, 69, 4, cfg_dict, 1, (-1.0, 0.0, 0.0))
+    return ckpt_path
+
+
+@pytest.mark.parametrize("mode", ["shadow", "replay", "tandem"])
+def test_dry_run_modes(tmp_path: Path, mode: str):
+    out_dir = tmp_path / mode
+    argv = [mode, "--max-ticks", "40", "--fake-tau-s", "0.06", "--out-dir", str(out_dir)]
+    if mode in ("replay", "tandem"):
+        ckpt = _make_synthetic_ckpt(tmp_path)
+        argv.extend(["--checkpoint", str(ckpt)])
+    if mode == "replay":
+        argv.append("--allow-non-strike")
+    code = run_real.main(argv)
     assert code == 0
     assert "lerobot" not in sys.modules
-    files = list(tmp_path.glob("shadow_*.npz"))
+    files = list(out_dir.glob(f"{mode}_*.npz"))
     assert len(files) == 1
     with np.load(files[0]) as data:
-        for key in ("t", "target", "q_real", "send_ms", "read_ms"):
+        for key in ("t", "target", "q_real", "send_ms", "read_ms", "loop_ms"):
             assert key in data
-            assert len(data[key]) == 40
+            if mode == "shadow":
+                assert len(data[key]) == 40
+            else:
+                assert 0 < len(data[key]) <= 40
+        if mode == "shadow":
+            assert "q_sim" in data and len(data["q_sim"]) == 40
+        elif mode == "replay":
+            for k in ("q_sim", "paddle_sim", "legal_strike", "credited_pins", "truncated"):
+                assert k in data
+        else:
+            for k in ("obs_actor", "qd", "legal_strike", "credited_pins"):
+                assert k in data
         assert bool(data["fault"]) is False
         assert bool(data["interrupted"]) is False
 
+
+def test_dry_run_shadow_quantized_sigint(tmp_path: Path, monkeypatch):
     # Quantized shadow interrupted cleanly saves telemetry with fault=False, interrupted=True and torque OFF.
     cal = load_calibration()
     limits = intersect_joint_limits(cal)
@@ -302,10 +346,18 @@ def test_dry_run_shadow(tmp_path: Path, monkeypatch):
         assert bool(data["interrupted"]) is True
 
 
-def test_live_flag_errors(monkeypatch, capsys):
-    with pytest.raises(SystemExit) as exc_info:
-        run_real.main(["shadow", "--live"])
-    assert exc_info.value.code == 2
+def test_live_flag_errors(tmp_path: Path, monkeypatch, capsys):
+    ckpt = _make_synthetic_ckpt(tmp_path)
+    for argv in (
+        ["shadow", "--live"],
+        ["replay", "--live", "--checkpoint", str(ckpt)],
+        ["tandem", "--live", "--checkpoint", str(ckpt)],
+        ["replay", "--live", "--port", "/dev/null", "--checkpoint", str(ckpt)],
+        ["tandem", "--live", "--port", "/dev/null", "--checkpoint", str(ckpt)],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            run_real.main(argv)
+        assert exc_info.value.code == 2
 
     real_import = builtins.__import__
 
@@ -458,3 +510,179 @@ def test_real_sigint():
         r_dbl.run_session(_run_double_sigint)
     assert arm_dbl.bus.disconnect_calls == [False]
     assert signal.getsignal(signal.SIGINT) is orig_handler
+
+
+def test_twin_env_parity():
+    actions = [
+        np.array([0.8, -0.4, 0.6, 0.2], dtype=np.float32),
+        np.array([-0.3, 0.7, -0.5, 0.9], dtype=np.float32),
+        np.array([0.5, 0.5, -0.2, -0.6], dtype=np.float32),
+    ]
+    plain = SO101BowlingEnv(dr=False)
+    plain.reset(seed=0)
+    plain_targets, plain_qpos, plain_obs, plain_rews, plain_prev_deltas = [], [], [], [], []
+    for act in actions:
+        obs, rew, _term, _trunc, _info = plain.step(act)
+        plain_targets.append(plain._cmd_target.copy())
+        plain_qpos.append(plain.data.qpos[plain.ids.active_qpos_addrs].copy())
+        plain_obs.append(obs["actor"].copy())
+        plain_rews.append(float(rew))
+        plain_prev_deltas.append(plain._prev_delta.copy())
+
+    step_idx = 0
+
+    def _exchange(target4: np.ndarray) -> np.ndarray:
+        assert np.allclose(target4, plain_targets[step_idx], atol=1e-12)
+        return plain_qpos[step_idx]
+
+    twin = run_real.TwinEnv(exchange=_exchange)
+    twin.reset(seed=0)
+    for i, act in enumerate(actions):
+        step_idx = i
+        obs, rew, _term, _trunc, _info = twin.step(act)
+        assert obs["actor"].shape == (37,)
+        assert np.allclose(obs["actor"], plain_obs[i], atol=2e-3)
+        # Pre-step snapshot paddle sits at linear lerp vs exponential PD (~5.6e-3 shaping diff).
+        assert rew == pytest.approx(plain_rews[i], abs=1e-2)
+        assert np.allclose(twin._prev_delta, plain_prev_deltas[i], atol=1e-12)
+
+
+def test_twin_env_slaves_arm():
+    _cfg, _cal, _limits, plain, guard, home6 = _make_guard()
+    q_fixed = plain._active_home + 0.05
+    twin = run_real.TwinEnv(exchange=lambda _t: q_fixed)
+    twin.reset(seed=0)
+    obs, _rew, _term, _trunc, _info = twin.step(np.array([1.0, -1.0, 1.0, -1.0], dtype=np.float32))
+    assert np.allclose(twin.data.qpos[twin.ids.active_qpos_addrs], q_fixed, atol=2e-3)
+    assert np.allclose(obs["actor"][:4], q_fixed, atol=2e-3)
+    _, _, expected_paddle = guard.fk_bounds(run_real.q6_from_active(q_fixed, home6))
+    assert np.allclose(obs["actor"][12:15], expected_paddle, atol=2e-3)
+
+
+def test_twin_env_timeout_coast_and_invalid_break():
+    plain = SO101BowlingEnv(dr=False)
+    plain.reset(seed=0)
+    home4 = plain._active_home.copy()
+
+    # 1. Timeout + full coast: 80 zero-action steps invoke exchange exactly 80 times (never during reset or coast).
+    calls = [0]
+
+    def _hold_exchange(_target4: np.ndarray) -> np.ndarray:
+        calls[0] += 1
+        return home4
+
+    twin_to = run_real.TwinEnv(exchange=_hold_exchange)
+    twin_to.reset(seed=0)
+    assert calls[0] == 0
+    zero_act = np.zeros(4, dtype=np.float32)
+    done = False
+    info = {}
+    for _ in range(80):
+        _obs, _rew, term, trunc, info = twin_to.step(zero_act)
+        done = bool(term or trunc)
+    assert done is True
+    assert info["end_reason"] == "delivery_timeout"
+    assert calls[0] == 80
+
+    # 2. Early INVALID break mid-step still snaps final qpos/obs to q1.
+    q_foul = np.array([0.0, 0.6, -0.6, 0.0], dtype=np.float64)
+    foul_calls = [0]
+
+    def _foul_exchange(_target4: np.ndarray) -> np.ndarray:
+        foul_calls[0] += 1
+        return q_foul
+
+    twin_foul = run_real.TwinEnv(exchange=_foul_exchange)
+    twin_foul.reset(seed=0)
+    obs, _rew, term, _trunc, _info = twin_foul.step(zero_act)
+    assert term is True
+    assert twin_foul.scorer.phase == run_real.DeliveryPhase.INVALID
+    assert twin_foul._sub < twin_foul.substeps
+    assert foul_calls[0] == 1
+    assert np.allclose(obs["actor"][:4], q_foul, atol=1e-5)
+
+
+def test_checkpoint_args_mismatch_and_replay_gate(tmp_path: Path, capsys):
+    env = SO101BowlingEnv(dr=False)
+
+    # Legacy train.py checkpoint without max_action_rad / action_ema_alpha warns cleanly instead of failing.
+    legacy_ckpt = _make_synthetic_ckpt(tmp_path, name="legacy.pt")
+    capsys.readouterr()
+    run_real.load_validated_actor(legacy_ckpt, env)
+    assert "omit" in capsys.readouterr().err
+
+    bad_action = _make_synthetic_ckpt(tmp_path, max_action_rad=0.25, name="bad_act.pt")
+    with pytest.raises(ValueError, match="max_action_rad"):
+        run_real.load_validated_actor(bad_action, env)
+
+    bad_alpha = _make_synthetic_ckpt(tmp_path, action_ema_alpha=0.8, name="bad_alpha.pt")
+    with pytest.raises(ValueError, match="action_ema_alpha"):
+        run_real.load_validated_actor(bad_alpha, env)
+
+    good_ckpt = _make_synthetic_ckpt(tmp_path, max_action_rad=0.15, action_ema_alpha=0.5, name="good.pt")
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc_info:
+        run_real.main(["replay", "--checkpoint", str(good_ckpt), "--out-dir", str(tmp_path / "gate")])
+    assert exc_info.value.code == 2
+    assert "did not score a legal strike" in capsys.readouterr().err
+
+
+def test_tandem_fault_and_sigint_cleanup(tmp_path: Path, monkeypatch):
+    cal = load_calibration()
+    limits = intersect_joint_limits(cal)
+    home6 = run_real.home_q6(load_config(), limits, cal)
+    ckpt = _make_synthetic_ckpt(tmp_path)
+
+    # 1. Read failure inside TwinEnv step leaves torque ON and saves fault=True telemetry.
+    class TandemFailArm(run_real.FakeArm):
+        def __init__(self):
+            super().__init__(cal, home6)
+            self.ticks = 0
+
+        def send_action(self, action):
+            self.ticks += 1
+            return super().send_action(action)
+
+        def get_observation(self):
+            if self.ticks == 18:
+                raise RuntimeError("tandem read failure")
+            return super().get_observation()
+
+    arm_fail = TandemFailArm()
+    monkeypatch.setattr(run_real, "_make_arm", lambda *a, **kw: arm_fail)
+    f_dir = tmp_path / "tandem_fault"
+    with pytest.raises(run_real.SafetyFault, match="get_observation failed"):
+        run_real.main(["tandem", "--checkpoint", str(ckpt), "--max-ticks", "40", "--out-dir", str(f_dir)])
+    assert arm_fail.bus.disconnect_calls == [False]
+    f_files = list(f_dir.glob("tandem_*.npz"))
+    assert len(f_files) == 1
+    with np.load(f_files[0]) as data:
+        assert bool(data["fault"]) is True
+
+    # 2. Real SIGINT inside TwinEnv step unwinds, ramps home, disconnects torque OFF, and saves interrupted=True.
+    orig_handler = signal.getsignal(signal.SIGINT)
+
+    class TandemSigintArm(run_real.FakeArm):
+        def __init__(self):
+            super().__init__(cal, home6)
+            self.ticks = 0
+
+        def send_action(self, action):
+            self.ticks += 1
+            if self.ticks == 18:
+                os.kill(os.getpid(), signal.SIGINT)
+            return super().send_action(action)
+
+    arm_sig = TandemSigintArm()
+    monkeypatch.setattr(run_real, "_make_arm", lambda *a, **kw: arm_sig)
+    s_dir = tmp_path / "tandem_sigint"
+    code = run_real.main(["tandem", "--checkpoint", str(ckpt), "--max-ticks", "40", "--out-dir", str(s_dir)])
+    assert code == 130
+    assert arm_sig.bus.disconnect_calls == [True]
+    assert signal.getsignal(signal.SIGINT) is orig_handler
+    s_files = list(s_dir.glob("tandem_*.npz"))
+    assert len(s_files) == 1
+    with np.load(s_files[0]) as data:
+        assert bool(data["fault"]) is False
+        assert bool(data["interrupted"]) is True
+

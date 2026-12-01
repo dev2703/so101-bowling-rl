@@ -17,6 +17,7 @@ from typing import Any
 
 import mujoco
 import numpy as np
+import torch
 
 from so101_bowling.assets import SceneEntityIds
 from so101_bowling.config import (
@@ -31,6 +32,8 @@ from so101_bowling.config import (
     mjcf_to_hw,
 )
 from so101_bowling.env import SO101BowlingEnv
+from so101_bowling.policy import load_actor
+from so101_bowling.scorer import DeliveryPhase
 
 # Bare joint keys and floats are required by lerobot's ensure_safe_goal_position().
 MAX_RELATIVE_TARGET: dict[str, float] = {
@@ -68,6 +71,17 @@ def home_q6(
         else:
             inset = 2.0 * (2.0 * math.pi) / (cal.counts_per_rev - 1)
         out[j] = float(np.clip(cfg.robot.home_qpos[j], lo + inset, hi - inset))
+    return out
+
+
+def q6_from_active(q4: np.ndarray, home6: Mapping[str, float]) -> dict[str, float]:
+    """Build a 6-joint dict from active 4-DOF targets plus held wrist_roll and gripper from home6."""
+    arr = np.asarray(q4, dtype=np.float64)
+    if arr.shape != (len(ACTIVE_JOINTS),):
+        raise ValueError(f"Expected 4 active joint targets, got shape {arr.shape}")
+    out = {j: float(arr[i]) for i, j in enumerate(ACTIVE_JOINTS)}
+    out["wrist_roll"] = float(home6["wrist_roll"])
+    out["gripper"] = float(home6["gripper"])
     return out
 
 
@@ -818,12 +832,13 @@ def _make_arm(
 ) -> Any:
     if args.live:
         return make_robot(args.port, robot_id=args.robot_id)
-    return FakeArm(cal, home6, signs=signs, dt_s=dt_s)
+    return FakeArm(cal, home6, signs=signs, tau_s=args.fake_tau_s, dt_s=dt_s)
 
 
 def run_shadow(args: argparse.Namespace, signs: Mapping[str, float] | None) -> int:
     """Run shadow step-response diagnostic comparing physical servos vs MuJoCo sim."""
     _cfg, cal, _limits, env, guard, home6 = _build_context()
+    Path(args.out_dir).mkdir(parents=True, exist_ok=True)
     env.reset(seed=0)
     schedule = _build_shadow_schedule(args.max_ticks)
 
@@ -902,20 +917,356 @@ def run_shadow(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
             )
         _print_latency_stats(runner.log)
 
-        out_dir = Path(args.out_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_path = out_dir / f"shadow_{ts}.npz"
-        np.savez(
-            out_path,
+        _save_telemetry(
+            args.out_dir,
+            "shadow",
             **arrs,
             q_sim=q_sim_arr,
             fault=np.bool_(faulted),
             interrupted=np.bool_(runner.interrupted),
         )
-        print(f"[shadow] Saved telemetry to {out_path}", flush=True)
 
     return 130 if runner.interrupted else 0
+
+
+def _save_telemetry(out_dir: str | Path, prefix: str, **arrays: Any) -> Path:
+    dest_dir = Path(out_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_path = dest_dir / f"{prefix}_{ts}.npz"
+    np.savez(out_path, **arrays)
+    print(f"[{prefix}] Saved telemetry to {out_path}", flush=True)
+    return out_path
+
+
+def load_validated_actor(
+    ckpt_path: str | Path,
+    env: SO101BowlingEnv,
+) -> tuple[Any, np.ndarray, np.ndarray]:
+    """Load policy checkpoint; verify layout version, 37D/4D dims, action params (or warn if omitted)."""
+    actor, obs_mean, obs_std = load_actor(ckpt_path)
+    env_obs_dim = int(env.observation_space["actor"].shape[0])
+    if obs_mean.shape != (env_obs_dim,):
+        raise ValueError(
+            f"Checkpoint expects {obs_mean.shape[0]}D actor observations, but env returns {env_obs_dim}D"
+        )
+    env_act_dim = int(env.action_space.shape[0])
+    if actor.mean.out_features != env_act_dim:
+        raise ValueError(
+            f"Checkpoint expects {actor.mean.out_features}D actions, but env expects {env_act_dim}D"
+        )
+    ckpt = torch.load(Path(ckpt_path), map_location="cpu", weights_only=True)
+    ckpt_args = ckpt.get("args", {})
+    missing: list[str] = []
+    for key, env_val in (
+        ("max_action_rad", env.cfg.robot.max_action_rad),
+        ("action_ema_alpha", env.cfg.robot.action_ema_alpha),
+    ):
+        val = ckpt_args.get(key) if isinstance(ckpt_args, Mapping) else None
+        if val is None:
+            missing.append(key)
+        elif not math.isclose(float(val), float(env_val), rel_tol=1e-6, abs_tol=1e-6):
+            raise ValueError(f"Checkpoint args[{key!r}]={val} != workspace config {env_val}")
+    if missing:
+        print(
+            f"WARNING: checkpoint args omit {missing}; verify workspace "
+            f"max_action_rad={env.cfg.robot.max_action_rad} and "
+            f"action_ema_alpha={env.cfg.robot.action_ema_alpha} match training.",
+            file=sys.stderr,
+            flush=True,
+        )
+    return actor, obs_mean, obs_std
+
+
+def _policy_action(
+    actor: Any,
+    obs_mean: np.ndarray,
+    obs_std: np.ndarray,
+    actor_obs: np.ndarray,
+) -> np.ndarray:
+    """Compute deterministic mean action matching scripts/eval.py:78-82."""
+    norm_obs = np.clip((actor_obs - obs_mean) / obs_std, -10.0, 10.0).astype(np.float32)
+    with torch.no_grad():
+        raw = actor.dist(torch.from_numpy(norm_obs).unsqueeze(0)).mean
+    return np.clip(raw.squeeze(0).numpy(), -1.0, 1.0)
+
+
+class TwinEnv(SO101BowlingEnv):
+    """Sim twin: arm kinematically slaved to physical arm; ball/pins remain physical."""
+
+    def __init__(self, exchange: Callable[[np.ndarray], np.ndarray], **kw: Any) -> None:
+        kw["dr"] = False
+        super().__init__(**kw)
+        self._exchange = exchange
+        self._sub = 0
+        self._q0: np.ndarray | None = None
+        self._q1: np.ndarray | None = None
+
+    def reset(self, *, seed: int | None = None, options: dict | None = None):
+        self._sub = 0
+        self._q0 = None
+        self._q1 = None
+        out = super().reset(seed=seed, options=options)
+        assert self._action_delay == 0
+        return out
+
+    def step(self, action):
+        self._sub = 0
+        return super().step(action)
+
+    def _advance(self):
+        if self._sub < self.substeps:
+            qa, va = self.ids.active_qpos_addrs, self.ids.active_qvel_addrs
+            if self._sub == 0:
+                self._q0 = self.data.qpos[qa].copy()
+                self._q1 = np.asarray(self._exchange(self._cmd_target.copy()), dtype=np.float64)
+            assert self._q0 is not None and self._q1 is not None
+            s0 = self._sub / self.substeps
+            s1 = (self._sub + 1) / self.substeps
+            q_cur = self._q0 + s0 * (self._q1 - self._q0)
+            q_next = self._q0 + s1 * (self._q1 - self._q0)
+            self.data.qpos[qa] = q_cur
+            self.data.qvel[va] = (self._q1 - self._q0) / self._control_dt
+            # Keep _cmd_target untouched while preventing implicitfast actuators from fighting real lag.
+            self.data.ctrl[self.ids.active_actuator_ids] = q_next
+        self._sub += 1
+        snap = super()._advance()
+        if (
+            self._sub <= self.substeps
+            and (self._sub == self.substeps or self.scorer.phase == DeliveryPhase.INVALID)
+            and self._q1 is not None
+        ):
+            self.data.qpos[self.ids.active_qpos_addrs] = self._q1
+        return snap
+
+
+def _rollout_nominal(
+    env: SO101BowlingEnv,
+    guard: SafetyGuard,
+    home6: Mapping[str, float],
+    actor: Any,
+    obs_mean: np.ndarray,
+    obs_std: np.ndarray,
+    seed: int,
+) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray], dict[str, Any]]:
+    """Run deterministic dr=False rollout, guard all nominal targets, and warm up PyTorch policy."""
+    obs, _ = env.reset(seed=seed)
+    done = False
+    info: dict[str, Any] = {}
+    sim_targets: list[np.ndarray] = []
+    sim_qpos: list[np.ndarray] = []
+    sim_paddles: list[np.ndarray] = []
+    while not done:
+        act = _policy_action(actor, obs_mean, obs_std, obs["actor"])
+        obs, _rew, term, trunc, info = env.step(act)
+        sim_targets.append(env._cmd_target.copy())
+        sim_qpos.append(env.data.qpos[env.ids.active_qpos_addrs].copy())
+        sim_paddles.append(env.data.site_xpos[env.ids.gripper_site_id].copy())
+        done = bool(term or trunc)
+    for t4 in sim_targets:
+        guard.check_target(q6_from_active(t4, home6))
+    return sim_targets, sim_qpos, sim_paddles, info
+
+
+def run_replay(args: argparse.Namespace, signs: Mapping[str, float] | None) -> int:
+    """Roll out deterministic dr=False trajectory in sim, guard it, and replay open-loop at 20 Hz."""
+    _cfg, cal, _limits, env, guard, home6 = _build_context()
+    Path(args.out_dir).mkdir(parents=True, exist_ok=True)
+    actor, obs_mean, obs_std = load_validated_actor(args.checkpoint, env)
+
+    sim_targets, sim_qpos, sim_paddles, info = _rollout_nominal(
+        env, guard, home6, actor, obs_mean, obs_std, args.seed
+    )
+    legal_delivery = bool(info.get("legal_delivery", False))
+    credited_pins = int(info.get("credited_pins", 0))
+    legal_strike = bool(info.get("legal_strike", False))
+    end_reason = str(info.get("end_reason", "unknown"))
+    if not legal_strike and not args.allow_non_strike:
+        print(
+            f"Error: Replay rollout did not score a legal strike "
+            f"(legal={int(legal_delivery)} pins={credited_pins} reason={end_reason}); "
+            "pass --allow-non-strike to run anyway",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+
+    truncated = False
+    if args.max_ticks is not None:
+        limit_n = max(0, int(args.max_ticks))
+        truncated = limit_n < len(sim_targets)
+        sim_targets = sim_targets[:limit_n]
+        sim_qpos = sim_qpos[:limit_n]
+        sim_paddles = sim_paddles[:limit_n]
+
+    target_seq = [q6_from_active(t4, home6) for t4 in sim_targets]
+
+    if args.live:
+        print(
+            "[replay] Confirm signs and home ruler-check via shadow before live replay.",
+            flush=True,
+        )
+
+    robot = _make_arm(args, cal, home6, signs, env._control_dt)
+    runner = Runner(robot, cal, guard, home6, signs=signs, dt_s=env._control_dt, live=args.live)
+
+    def _run(r: Runner) -> None:
+        for q6 in target_seq:
+            r.tick(q6, enforce_sigint=True, record=True)
+
+    faulted = False
+    try:
+        runner.run_session(_run, settle_ticks=20)
+    except BaseException:
+        faulted = True
+        raise
+    finally:
+        arrs = runner.log.as_arrays()
+        n_exec = len(arrs["t"])
+        q_sim_arr = np.asarray(sim_qpos, dtype=np.float64) if sim_qpos else np.zeros((0, 4), dtype=np.float64)
+        p_sim_arr = np.asarray(sim_paddles, dtype=np.float64) if sim_paddles else np.zeros((0, 3), dtype=np.float64)
+        print(
+            f"[replay] Sim rollout: steps={len(target_seq)} legal={int(legal_delivery)} "
+            f"pins={credited_pins} strike={int(legal_strike)} reason={end_reason}",
+            flush=True,
+        )
+        if n_exec > 0 and len(q_sim_arr) >= n_exec:
+            rms_4 = np.sqrt(np.mean((arrs["q_real"][:n_exec, :4] - q_sim_arr[:n_exec]) ** 2, axis=0))
+            max_gap_m = 0.0
+            for k in range(n_exec):
+                qk = {j: float(arrs["q_real"][k, i]) for i, j in enumerate(ALL_JOINTS)}
+                _, _, p_real = guard.fk_bounds(qk)
+                max_gap_m = max(max_gap_m, float(np.linalg.norm(p_real - p_sim_arr[k])))
+            print(
+                f"[replay] Real vs sim RMS (rad): {np.round(rms_4, 4).tolist()} | "
+                f"max FK paddle gap: {max_gap_m * 100.0:.2f} cm",
+                flush=True,
+            )
+        _print_latency_stats(runner.log)
+        _save_telemetry(
+            args.out_dir,
+            "replay",
+            **arrs,
+            q_sim=q_sim_arr,
+            paddle_sim=p_sim_arr,
+            legal_strike=np.bool_(legal_strike),
+            credited_pins=np.int64(credited_pins),
+            truncated=np.bool_(truncated),
+            fault=np.bool_(faulted),
+            interrupted=np.bool_(runner.interrupted),
+        )
+
+    return 130 if runner.interrupted else 0
+
+
+def run_tandem(args: argparse.Namespace, signs: Mapping[str, float] | None) -> int:
+    """Run closed-loop policy with physical arm slaved into MuJoCo ball/pin twin."""
+    cfg, cal, _limits, env, guard, home6 = _build_context()
+    Path(args.out_dir).mkdir(parents=True, exist_ok=True)
+    actor, obs_mean, obs_std = load_validated_actor(args.checkpoint, env)
+    # Preflight nominal rollout + PyTorch warm-up before connecting to hardware.
+    _rollout_nominal(env, guard, home6, actor, obs_mean, obs_std, args.seed)
+
+    exchange_slot: list[Callable[[np.ndarray], np.ndarray] | None] = [None]
+
+    def _dispatch_exchange(target4: np.ndarray) -> np.ndarray:
+        fn = exchange_slot[0]
+        if fn is None:
+            raise RuntimeError("TwinEnv exchange called before hardware session started")
+        return fn(target4)
+
+    twin = TwinEnv(exchange=_dispatch_exchange, cfg=cfg, cal=cal)
+    obs, _ = twin.reset(seed=args.seed)
+
+    if args.live:
+        print(
+            "[tandem] Confirm signs and home ruler-check via shadow before live tandem.",
+            flush=True,
+        )
+
+    robot = _make_arm(args, cal, home6, signs, env._control_dt)
+    runner = Runner(robot, cal, guard, home6, signs=signs, dt_s=env._control_dt, live=args.live)
+
+    obs_actor_hist: list[np.ndarray] = []
+    qd_hist: list[np.ndarray] = []
+    ep_info: dict[str, Any] = {}
+    ep_steps = 0
+
+    def _run(r: Runner) -> None:
+        nonlocal ep_info, ep_steps
+        obs_cur = obs
+
+        def _exchange(target4: np.ndarray) -> np.ndarray:
+            q_real6 = r.tick(q6_from_active(target4, home6), enforce_sigint=True, record=True)
+            return active_from_q6(q_real6)
+
+        exchange_slot[0] = _exchange
+        done = False
+        while not done and (args.max_ticks is None or ep_steps < int(args.max_ticks)):
+            act = _policy_action(actor, obs_mean, obs_std, obs_cur["actor"])
+            obs_cur, _rew, term, trunc, info = twin.step(act)
+            obs_actor_hist.append(obs_cur["actor"].copy())
+            qd_hist.append(obs_cur["actor"][4:8].copy())
+            ep_steps += 1
+            done = bool(term or trunc)
+            ep_info = info
+
+    faulted = False
+    try:
+        runner.run_session(_run, settle_ticks=20)
+    except BaseException:
+        faulted = True
+        raise
+    finally:
+        arrs = runner.log.as_arrays()
+        obs_dim = int(env.observation_space["actor"].shape[0])
+        obs_arr = np.asarray(obs_actor_hist, dtype=np.float32) if obs_actor_hist else np.zeros((0, obs_dim), dtype=np.float32)
+        qd_arr = np.asarray(qd_hist, dtype=np.float32) if qd_hist else np.zeros((0, 4), dtype=np.float32)
+        legal_delivery = bool(ep_info.get("legal_delivery", False))
+        credited_pins = int(ep_info.get("credited_pins", 0))
+        legal_strike = bool(ep_info.get("legal_strike", False))
+        end_reason = str(ep_info.get("end_reason", "unknown" if ep_info else "incomplete"))
+        print(
+            f"[tandem] Episode: steps={ep_steps} legal={int(legal_delivery)} "
+            f"pins={credited_pins} strike={int(legal_strike)} reason={end_reason}",
+            flush=True,
+        )
+        if len(arrs["t"]) > 0:
+            rms_4 = np.sqrt(np.mean((arrs["target"][:, :4] - arrs["q_real"][:, :4]) ** 2, axis=0))
+            print(f"[tandem] Command vs real RMS (rad): {np.round(rms_4, 4).tolist()}", flush=True)
+        _print_latency_stats(runner.log)
+        _save_telemetry(
+            args.out_dir,
+            "tandem",
+            **arrs,
+            obs_actor=obs_arr,
+            qd=qd_arr,
+            legal_strike=np.bool_(legal_strike),
+            credited_pins=np.int64(credited_pins),
+            fault=np.bool_(faulted),
+            interrupted=np.bool_(runner.interrupted),
+        )
+
+    return 130 if runner.interrupted else 0
+
+
+def _add_common_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--live", action="store_true", help="Connect to real SO-101 servos (default: FakeArm dry-run).")
+    subparser.add_argument("--port", type=str, default=None, help="Serial port for live SO-101 servos.")
+    subparser.add_argument("--robot-id", type=str, default=DEFAULT_ROBOT_ID, help="lerobot calibration id.")
+    subparser.add_argument(
+        "--joint-signs",
+        type=str,
+        default=None,
+        help="5 comma-separated +-1 signs (shoulder_pan,shoulder_lift,elbow_flex,wrist_flex,wrist_roll).",
+    )
+    subparser.add_argument(
+        "--fake-tau-s",
+        type=float,
+        default=0.05,
+        help="First-order lag tau (s) for FakeArm dry-runs; match shadow t90/2.3 before --live.",
+    )
+    subparser.add_argument("--max-ticks", type=int, default=None, help="Limit number of run ticks.")
+    subparser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Directory for saved telemetry .npz.")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -923,17 +1274,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     subparsers = parser.add_subparsers(dest="mode", required=True)
 
     shadow_p = subparsers.add_parser("shadow", help="Run +-0.15 rad step diagnostics vs simulation.")
-    shadow_p.add_argument("--live", action="store_true", help="Connect to real SO-101 servos (default: FakeArm dry-run).")
-    shadow_p.add_argument("--port", type=str, default=None, help="Serial port for live SO-101 servos.")
-    shadow_p.add_argument("--robot-id", type=str, default=DEFAULT_ROBOT_ID, help="lerobot calibration id.")
-    shadow_p.add_argument(
-        "--joint-signs",
-        type=str,
-        default=None,
-        help="5 comma-separated +-1 signs (shoulder_pan,shoulder_lift,elbow_flex,wrist_flex,wrist_roll).",
-    )
-    shadow_p.add_argument("--max-ticks", type=int, default=None, help="Limit number of run ticks.")
-    shadow_p.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Directory for saved telemetry .npz.")
+    _add_common_args(shadow_p)
+
+    replay_p = subparsers.add_parser("replay", help="Roll out dr=False policy and replay open-loop at 20 Hz.")
+    _add_common_args(replay_p)
+    replay_p.add_argument("--checkpoint", type=Path, required=True, help="Path to .pt checkpoint from scripts/train.py.")
+    replay_p.add_argument("--seed", type=int, default=0, help="Reset seed (dr=False makes rollouts seed-invariant).")
+    replay_p.add_argument("--allow-non-strike", action="store_true", help="Allow replaying a rollout that did not strike.")
+
+    tandem_p = subparsers.add_parser("tandem", help="Run closed-loop TwinEnv policy synced with real/fake arm.")
+    _add_common_args(tandem_p)
+    tandem_p.add_argument("--checkpoint", type=Path, required=True, help="Path to .pt checkpoint from scripts/train.py.")
+    tandem_p.add_argument("--seed", type=int, default=0, help="Reset seed (dr=False makes rollouts seed-invariant).")
     return parser.parse_args(argv)
 
 
@@ -941,6 +1293,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.live and not args.port:
         print("Error: --port is required when --live is set.", file=sys.stderr)
+        raise SystemExit(2)
+    if args.live and args.mode in ("replay", "tandem") and not args.joint_signs:
+        print(
+            f"Error: --joint-signs is required for --live {args.mode} after confirming signs in shadow.",
+            file=sys.stderr,
+        )
         raise SystemExit(2)
     try:
         signs = parse_joint_signs(args.joint_signs)
@@ -950,6 +1308,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.mode == "shadow":
         return run_shadow(args, signs)
+    if args.mode == "replay":
+        return run_replay(args, signs)
+    if args.mode == "tandem":
+        return run_tandem(args, signs)
     print(f"Error: unsupported mode {args.mode!r}", file=sys.stderr)
     raise SystemExit(2)
 
