@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import math
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -194,6 +195,8 @@ class JointCalibration:
     norm_mode: str
     mjcf_min: float
     mjcf_max: float
+    drive_mode: int = 0
+    homing_offset: int = 0
 
 
 @dataclass(frozen=True)
@@ -259,6 +262,8 @@ def load_calibration(yaml_path: str | Path | None = None) -> CalibrationMap:
             norm_mode=str(raw_joints[name]["norm_mode"]),
             mjcf_min=float(raw_joints[name]["mjcf_min"]),
             mjcf_max=float(raw_joints[name]["mjcf_max"]),
+            drive_mode=int(raw_joints[name].get("drive_mode", 0)),
+            homing_offset=int(raw_joints[name].get("homing_offset", 0)),
         )
         for name in ALL_JOINTS
     }
@@ -290,6 +295,85 @@ def intersect_joint_limits(cal: CalibrationMap) -> dict[str, tuple[float, float]
             raise ValueError(f"Degenerate intersected limit for {jname}: [{lo}, {hi}]")
         limits[jname] = (lo, hi)
     return limits
+
+
+def _validate_signs(signs: Mapping[str, float] | None) -> dict[str, float]:
+    resolved = {name: 1.0 for name in ALL_JOINTS[:5]}
+    if signs is None:
+        return resolved
+    for name, val in signs.items():
+        if name == "gripper":
+            raise ValueError("Gripper does not accept a sign override")
+        if name not in resolved:
+            raise ValueError(f"Unknown joint sign key: {name!r}")
+        if isinstance(val, bool):
+            raise ValueError(f"Sign for {name} must be +1 or -1, got {val!r}")
+        try:
+            fval = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Sign for {name} must be +1 or -1, got {val!r}") from exc
+        if fval not in (1.0, -1.0):
+            raise ValueError(f"Sign for {name} must be +1 or -1, got {val!r}")
+        resolved[name] = fval
+    return resolved
+
+
+def _require_finite_scalar(mapping: Mapping[str, float], key: str) -> float:
+    raw = mapping[key]
+    if isinstance(raw, bool):
+        raise ValueError(f"Expected finite number for {key!r}, got {raw!r}")
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"Expected finite number for {key!r}, got {raw!r}")
+    return val
+
+
+def mjcf_to_hw(
+    q: Mapping[str, float],
+    cal: CalibrationMap,
+    signs: Mapping[str, float] | None = None,
+) -> dict[str, float]:
+    """Convert MJCF joint radians (all 6 joints) to lerobot hardware units (.pos dict)."""
+    resolved = _validate_signs(signs)
+    out: dict[str, float] = {}
+    for name in ALL_JOINTS:
+        val = _require_finite_scalar(q, name)
+        jc = cal.joints[name]
+        if jc.norm_mode == "degrees":
+            out[f"{name}.pos"] = resolved[name] * math.degrees(val)
+        elif jc.norm_mode == "range_0_100":
+            span = jc.mjcf_max - jc.mjcf_min
+            if span <= 0.0:
+                raise ValueError(f"Degenerate MJCF range for {name}: [{jc.mjcf_min}, {jc.mjcf_max}]")
+            pct = 100.0 * (val - jc.mjcf_min) / span
+            out[f"{name}.pos"] = max(0.0, min(100.0, pct))
+        else:
+            raise ValueError(f"Unsupported norm_mode {jc.norm_mode!r} for {name}")
+    return out
+
+
+def hw_to_mjcf(
+    hw: Mapping[str, float],
+    cal: CalibrationMap,
+    signs: Mapping[str, float] | None = None,
+) -> dict[str, float]:
+    """Convert lerobot hardware observation dict (.pos keys) back to MJCF joint radians."""
+    resolved = _validate_signs(signs)
+    out: dict[str, float] = {}
+    for name in ALL_JOINTS:
+        val = _require_finite_scalar(hw, f"{name}.pos")
+        jc = cal.joints[name]
+        if jc.norm_mode == "degrees":
+            out[name] = resolved[name] * math.radians(val)
+        elif jc.norm_mode == "range_0_100":
+            span = jc.mjcf_max - jc.mjcf_min
+            if span <= 0.0:
+                raise ValueError(f"Degenerate MJCF range for {name}: [{jc.mjcf_min}, {jc.mjcf_max}]")
+            # Exact linear inverse of mjcf_to_hw on [0, 100].
+            out[name] = jc.mjcf_min + (val / 100.0) * span
+        else:
+            raise ValueError(f"Unsupported norm_mode {jc.norm_mode!r} for {name}")
+    return out
 
 
 def _coerce_scalar(value: Any, typ: type) -> Any:
