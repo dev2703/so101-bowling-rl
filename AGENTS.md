@@ -22,12 +22,12 @@ When acting as the **Orchestrator** (top-level thread on Gemini 4 Neon):
   Escalate ONLY for high-risk architecture decisions, database schema sign-off, concurrency/race conditions, or after a builder fails twice. Pass a tight, self-contained brief and wait for the answer.
 - **High-Volume Builder (`<ANTIGRAVITY_INSTANCE_ID>` / `<HYDROGEN_MODEL_ID>`):**
   Delegate scaffolding, boilerplate, broad multi-file refactors, and test-fix loops.
-- **Surgical Builder (`<CLAUDE_INSTANCE_ID>` / `<OPUS_5_5_MODEL_ID>`):**
+- **Surgical Builder (`<CLAUDE_INSTANCE_ID>` / `<SONNET_5_5_MODEL_ID>`):**
   Delegate complex core business logic, state machines, and subtle bug fixes.
 - **Fast Mechanical Edits (`<CURSOR_INSTANCE_ID>` / `<COMPOSER_2_5_MODEL_ID>`):**
   Delegate trivial mechanical renames or repetitive boilerplate when Cursor quota is preferred.
-- **Adversarial PR Reviewer (`<CLAUDE_INSTANCE_ID>` / `<OPUS_5_5_MODEL_ID>`, `effort: "max"`):**
-  Delegate final review of every worktree diff before merge (with Cursor `Astra 6.2` when available). Never let the same model family that wrote a feature be its sole reviewer (e.g., if Opus writes, review on Antigravity Gemini 4 Neon).
+- **Adversarial PR Reviewer (`<CURSOR_INSTANCE_ID>` / `<GROK_4_7_MODEL_ID>`):**
+  Delegate final review of every worktree diff before merge. Never let the same model family that wrote a feature be its sole reviewer.
 
 ## Quota & Fallback Protocol (T3 Code)
 When any delegated child thread fails with a rate limit, quota exhaustion, or usage-limit error:
@@ -35,10 +35,11 @@ When any delegated child thread fails with a rate limit, quota exhaustion, or us
 2. **Move the failed child thread in place** using `t3_thread_configure` with the next fallback `modelSelection` (`providerInstanceId` + `model` from the fallback ladder below), then resume it with `t3_thread_send`.
 3. **Fallback Ladder (use verified IDs from `orchestrator_capabilities`):**
    - Claude Pro `Opus 5.5` exhausted -> Antigravity `Claude Opus 5.5 (Thinking)` -> Antigravity `Gemini 4 Neon (xhigh)`
-   - Antigravity `Hydrogen` exhausted -> Claude Pro `Opus 5.5` -> Cursor `Grok 4.6` (or `Astra 6.2` when available)
-   - Claude Pro `Opus 5.5 (max)` review exhausted -> Antigravity `Claude Opus 5.5 (Thinking)` -> cross-family review on Antigravity `Gemini 4 Neon` (or Cursor `Astra 6.2` when available)
+   - Claude Pro `Sonnet 5.5` exhausted -> Antigravity `Claude Sonnet 5.5 (Thinking)` -> Cursor `Grok 4.7`
+   - Antigravity `Hydrogen` exhausted -> Cursor `Grok 4.7` (or `Grok 4.6`) -> Claude Pro `Sonnet 5.5`
+   - Cursor `Grok 4.7` exhausted -> Cursor `Grok 4.6` -> cross-family review on Antigravity `Gemini 4 Neon` or Claude Pro `Sonnet 5.5`
    - Claude Pro `Haiku` recon exhausted -> Antigravity `Gemini 4 Hydrogen (low)` -> Cursor `Grok 4.5`
-4. **Never route fallbacks to third-party models inside Cursor** (only Cursor-pool models such as Grok 4.6/4.5, Composer 2.5, or Astra 6.2 when available are covered by the Cursor Pro weekly pool).
+4. **Never route fallbacks to third-party models inside Cursor** (only Grok 4.7/4.6/4.5 and Composer 2.5 are covered by the Cursor Pro weekly pool).
 5. **If the user manually switches this orchestrator thread to a fallback provider**, do not leave old provider-pinned scheduled wakes running—cancel and recreate any `schedule_task` on the active provider.
 
 ## Engineering & Behavioral Guidelines
