@@ -69,10 +69,8 @@ def _evaluate_greedy(
         obs, _ = env.reset(seed=10_000 + cfg.seed * 100 + ep)
         ep_ret, done, info = 0.0, False, {}
         while not done:
-            x = torch.from_numpy(actor_norm.normalize(obs["actor"])).unsqueeze(0)
-            with torch.no_grad():
-                act = model.actor.dist(x).mean.squeeze(0).numpy()
-            obs, reward, term, trunc, info = env.step(np.clip(act, -1.0, 1.0))
+            act = model.actor.act(obs["actor"], actor_norm.mean, actor_norm.std)
+            obs, reward, term, trunc, info = env.step(act)
             ep_ret += float(reward)
             done = bool(term or trunc)
         results.append((
@@ -254,22 +252,6 @@ def train(cfg: PPOConfig) -> Path:
                     nn.utils.clip_grad_norm_(model.critic.parameters(), cfg.max_grad_norm)
                     opt.step()
 
-            if recent:
-                m_ret = float(np.mean([r[0] for r in recent]))
-                m_leg = float(np.mean([r[1] for r in recent]))
-                m_pin = float(np.mean([r[2] for r in recent]))
-                m_str = float(np.mean([r[3] for r in recent]))
-                m_touch = float(np.mean([r[4] for r in recent]))
-                m_parts = [float(np.mean([r[k] for r in recent])) for k in range(6, 13)]
-                top = ",".join(
-                    f"{reason}:{count / len(recent):.0%}"
-                    for reason, count in Counter(r[5] for r in recent).most_common(2)
-                )
-            else:
-                m_ret = m_leg = m_pin = m_str = m_touch = 0.0
-                m_parts = [0.0] * 7
-                top = "none"
-
             if cfg.eval_every > 0 and global_step >= next_eval_step:
                 _sync_rollout_model(rollout_model, model)
                 det_ret, e_touch, e_leg, e_pin, e_str = _evaluate_greedy(
@@ -295,6 +277,21 @@ def train(cfg: PPOConfig) -> Path:
                     next_save_step += cfg.save_every
 
             if update == 1 or update % max(1, num_updates // 20) == 0 or update == num_updates:
+                if recent:
+                    m_ret = float(np.mean([r[0] for r in recent]))
+                    m_leg = float(np.mean([r[1] for r in recent]))
+                    m_pin = float(np.mean([r[2] for r in recent]))
+                    m_str = float(np.mean([r[3] for r in recent]))
+                    m_touch = float(np.mean([r[4] for r in recent]))
+                    m_parts = [float(np.mean([r[k] for r in recent])) for k in range(6, 13)]
+                    top = ",".join(
+                        f"{reason}:{count / len(recent):.0%}"
+                        for reason, count in Counter(r[5] for r in recent).most_common(2)
+                    )
+                else:
+                    m_ret = m_leg = m_pin = m_str = m_touch = 0.0
+                    m_parts = [0.0] * 7
+                    top = "none"
                 sps = global_step / max(1e-6, perf_counter() - t0)
                 shp, cnt, cst, lch, app, pin, pen = m_parts
                 print(

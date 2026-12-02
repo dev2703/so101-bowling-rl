@@ -69,6 +69,16 @@ class Actor(nn.Module):
         std = torch.exp(self.log_std.clamp(-5.0, 2.0)).expand_as(mean)
         return Normal(mean, std)
 
+    def act(
+        self, obs: np.ndarray, mean: np.ndarray, std: np.ndarray, *, deterministic: bool = True
+    ) -> np.ndarray:
+        """Normalize one actor observation and return a clipped action in [-1, 1]."""
+        norm = np.clip((obs - mean) / std, -10.0, 10.0).astype(np.float32)
+        with torch.no_grad():
+            dist = self.dist(torch.from_numpy(norm).unsqueeze(0))
+            raw = dist.mean if deterministic else dist.sample()
+        return np.clip(raw.squeeze(0).numpy(), -1.0, 1.0)
+
 
 class ActorCritic(nn.Module):
     """Actor-Critic pairing deployable Actor with a 2-layer MLP value head.

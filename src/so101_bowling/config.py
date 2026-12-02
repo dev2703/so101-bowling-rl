@@ -222,17 +222,24 @@ def _build_section(cls: type, raw: dict[str, Any] | None):
     return cls(**kwargs)
 
 
+def _load_yaml_mapping(path: Path, kind: str, cls_name: str, valid_keys: set[str]) -> dict[str, Any]:
+    if not path.exists():
+        raise FileNotFoundError(f"{kind} not found: {path}")
+    raw = yaml.safe_load(path.read_text()) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{kind} must be a YAML mapping: {path}")
+    unknown = sorted(map(str, set(raw) - valid_keys))
+    if unknown:
+        raise ValueError(f"Unknown {cls_name} keys in {path}: {', '.join(unknown)}")
+    return raw
+
+
 def load_config(path: str | Path | None = None) -> WorkspaceConfig:
     """Load WorkspaceConfig from YAML, defaulting to configs/workspace.yaml."""
     cfg_path = Path(path) if path is not None else _DEFAULT_WORKSPACE_YAML
-    if not cfg_path.exists():
-        raise FileNotFoundError(f"Workspace config not found: {cfg_path}")
-    raw: dict[str, Any] = yaml.safe_load(cfg_path.read_text()) or {}
-    if not isinstance(raw, dict):
-        raise ValueError(f"Workspace config must be a YAML mapping: {cfg_path}")
-    unknown = sorted(map(str, set(raw) - {f.name for f in fields(WorkspaceConfig)}))
-    if unknown:
-        raise ValueError(f"Unknown WorkspaceConfig keys in {cfg_path}: {', '.join(unknown)}")
+    raw = _load_yaml_mapping(
+        cfg_path, "Workspace config", "WorkspaceConfig", {f.name for f in fields(WorkspaceConfig)}
+    )
     hints = get_type_hints(WorkspaceConfig)
     return WorkspaceConfig(**{name: _build_section(hints[name], raw.get(name, {})) for name in hints})
 
@@ -386,16 +393,7 @@ def load_policy_config(
     merged: dict[str, Any] = {}
 
     if yaml_path is not None:
-        path = Path(yaml_path)
-        if not path.exists():
-            raise FileNotFoundError(f"Policy config not found: {path}")
-        raw = yaml.safe_load(path.read_text()) or {}
-        if not isinstance(raw, dict):
-            raise ValueError(f"Policy config must be a YAML mapping: {path}")
-        unknown = sorted(set(raw) - valid)
-        if unknown:
-            raise ValueError(f"Unknown {cls.__name__} keys in {path}: {', '.join(unknown)}")
-        merged.update(raw)
+        merged.update(_load_yaml_mapping(Path(yaml_path), "Policy config", cls.__name__, valid))
 
     if overrides:
         unknown = sorted(set(overrides) - valid)

@@ -1,4 +1,4 @@
-"""Eval"""
+"""Evaluate a trained PPO checkpoint or random policy on SO101BowlingEnv."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from collections import Counter
 import time
 
 import numpy as np
-import torch
 
 from so101_bowling import SO101BowlingEnv
 from so101_bowling.policy import load_actor
@@ -74,11 +73,7 @@ def evaluate(args: argparse.Namespace) -> dict[str, object]:
                 if use_random:
                     act = rng.uniform(-1.0, 1.0, size=env.action_space.shape).astype(np.float32)
                 else:
-                    norm_obs = np.clip((obs["actor"] - obs_mean) / obs_std, -10.0, 10.0).astype(np.float32)
-                    with torch.no_grad():
-                        dist = actor.dist(torch.from_numpy(norm_obs).unsqueeze(0))
-                        raw = dist.sample() if args.stochastic else dist.mean
-                    act = np.clip(raw.squeeze(0).numpy(), -1.0, 1.0)
+                    act = actor.act(obs["actor"], obs_mean, obs_std, deterministic=not args.stochastic)
 
                 obs, rew, term, trunc, info = env.step(act)
                 ep_ret += float(rew)

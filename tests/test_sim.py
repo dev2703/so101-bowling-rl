@@ -24,6 +24,7 @@ from so101_bowling import (
     load_config,
 )
 from so101_bowling.policy import (
+    Actor,
     ActorCritic,
     RunningObsNorm,
     load_actor,
@@ -1174,3 +1175,29 @@ def test_separate_actor_critic_grad_clipping(
     assert actor_ids.isdisjoint(critic_ids)
     assert len(actor_ids) == 7 and len(critic_ids) == 6
     assert all(max_norm == pytest.approx(cfg.max_grad_norm) for _, max_norm in calls)
+
+
+def test_actor_act_normalizes_clips_and_samples() -> None:
+    torch.manual_seed(0)
+    actor = Actor(ACTOR_OBS_DIM, 4, hidden=16).eval()
+    obs = np.linspace(-20.0, 20.0, ACTOR_OBS_DIM, dtype=np.float32)
+    mean = np.zeros(ACTOR_OBS_DIM, dtype=np.float32)
+    std = np.full(ACTOR_OBS_DIM, 0.5, dtype=np.float32)
+
+    norm = np.clip((obs - mean) / std, -10.0, 10.0).astype(np.float32)
+    with torch.no_grad():
+        expected = np.clip(actor.dist(torch.from_numpy(norm).unsqueeze(0)).mean.squeeze(0).numpy(), -1.0, 1.0)
+
+    a1 = actor.act(obs, mean, std, deterministic=True)
+    a2 = actor.act(obs, mean, std, deterministic=True)
+    assert a1.shape == (4,) and np.all(np.isfinite(a1)) and np.all(np.abs(a1) <= 1.0)
+    assert np.array_equal(a1, a2) and np.allclose(a1, expected, atol=1e-7)
+
+    with torch.no_grad():
+        actor.mean.bias.fill_(5.0)
+        assert np.all(actor.act(obs, mean, std, deterministic=True) == 1.0)
+        actor.mean.bias.zero_()
+        actor.log_std.fill_(0.0)
+    samples = [actor.act(obs, mean, std, deterministic=False) for _ in range(8)]
+    assert all(np.all(np.isfinite(s)) and np.all(np.abs(s) <= 1.0) for s in samples)
+    assert any(not np.array_equal(s, samples[0]) for s in samples[1:])

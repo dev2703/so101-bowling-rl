@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields, replace
 import math
 
 import gymnasium as gym
@@ -136,43 +136,18 @@ class SO101BowlingEnv(gym.Env):
         self.delivery_timeout_s = self.cfg.delivery.max_steps * self._control_dt
 
         if scorer_cfg is None:
-            d, r = self.cfg.delivery, self.cfg.reward
+            valid = {f.name for f in fields(ScorerConfig)}
+            merged = {
+                k: v
+                for k, v in (asdict(self.cfg.delivery) | asdict(self.cfg.reward)).items()
+                if k in valid
+            }
             scorer_cfg = ScorerConfig(
-                gamma=r.gamma,
+                **merged,
                 sim_dt=self.cfg.robot.physics_dt,
                 ball_radius=self.cfg.ball.radius,
                 pin_belly_radius=self.cfg.pin.belly_radius,
-                staging_clearance_m=d.staging_clearance_m,
-                foul_line_x=d.foul_line_x,
-                release_line_x=d.release_line_x,
-                min_push_disp_m=d.min_push_disp_m,
-                min_launch_speed_mps=d.min_launch_speed_mps,
-                target_launch_speed_mps=d.target_launch_speed_mps,
-                aim_sigma_rad=d.aim_sigma_rad,
-                sep_dist_m=d.sep_dist_m,
-                sep_duration_s=d.sep_duration_s,
-                wobble_tilt_deg=d.wobble_tilt_deg,
-                full_fall_tilt_deg=d.full_fall_tilt_deg,
-                min_wobble_substeps=max(2, round(d.wobble_duration_s / self.cfg.robot.physics_dt)),
-                off_table_z_m=d.off_table_z_m,
-                quiet_vel_mps=d.quiet_vel_mps,
-                quiet_dwell_s=d.quiet_dwell_s,
-                max_coast_s=d.max_coast_s,
-                w_stage_phi=r.w_stage_phi,
-                w_push_phi=r.w_push_phi,
-                r_first_contact=r.r_first_contact,
-                w_contact_speed=r.w_contact_speed,
-                w_launch_angle=r.w_launch_angle,
-                w_ball_approach=r.w_ball_approach,
-                ball_approach_sigma_m=r.ball_approach_sigma_m,
-                w_partial_tilt=r.w_partial_tilt,
-                w_step_penalty=r.w_step_penalty,
-                w_action_jerk=r.w_action_jerk,
-                r_pin_credit=r.r_pin_credit,
-                r_strike_bonus=r.r_strike_bonus,
-                r_illegal_penalty=r.r_illegal_penalty,
-                r_soft_fault_penalty=r.r_soft_fault_penalty,
-                r_timeout_penalty=r.r_timeout_penalty,
+                min_wobble_substeps=max(2, round(self.cfg.delivery.wobble_duration_s / self.cfg.robot.physics_dt)),
             )
         self.scorer = DeliveryScorer(replace(scorer_cfg, sim_dt=self.cfg.robot.physics_dt))
 
