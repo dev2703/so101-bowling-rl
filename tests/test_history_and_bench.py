@@ -1,0 +1,338 @@
+"""Tests for ActorHistoryWrapper, train_ppo_history, benchmark, and colab_runner."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import sys
+import tarfile
+
+import numpy as np
+import pytest
+import torch
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1] / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import benchmark
+import colab_runner
+import train as train_ppo
+import train_ppo_history
+from so101_bowling import SO101BowlingEnv
+from so101_bowling.env import ACTOR_OBS_DIM, CRITIC_OBS_DIM, OBS_LAYOUT_VERSION
+
+
+def test_actor_history_wrapper_stacking_and_reset_padding():
+    base_env = SO101BowlingEnv(dr=False)
+    env = train_ppo_history.ActorHistoryWrapper(base_env, history_len=4)
+    try:
+        assert getattr(env, "obs_layout_version", None) == OBS_LAYOUT_VERSION
+        assert env.observation_space["actor"].shape == (4 * ACTOR_OBS_DIM,)
+        assert env.observation_space["critic"].shape == (CRITIC_OBS_DIM,)
+
+        obs0, _ = env.reset(seed=0)
+        actor0 = obs0["actor"]
+        critic0 = obs0["critic"]
+        assert actor0.shape == (4 * ACTOR_OBS_DIM,)
+        assert critic0.shape == (CRITIC_OBS_DIM,)
+        frames0 = actor0.reshape(4, ACTOR_OBS_DIM)
+        for k in range(1, 4):
+            np.testing.assert_allclose(frames0[k], frames0[0])
+
+        obs1, _, _, _, _ = env.step(np.array([0.5, -0.3, 0.2, 0.1], dtype=np.float32))
+        frames1 = obs1["actor"].reshape(4, ACTOR_OBS_DIM)
+        np.testing.assert_allclose(frames1[0], frames0[0])
+        np.testing.assert_allclose(frames1[2], frames0[0])
+        assert not np.allclose(frames1[3], frames0[0])
+
+        obs2, _, _, _, _ = env.step(np.array([-0.4, 0.4, -0.2, 0.3], dtype=np.float32))
+        frames2 = obs2["actor"].reshape(4, ACTOR_OBS_DIM)
+        np.testing.assert_allclose(frames2[2], frames1[3])
+        assert obs2["critic"].shape == (CRITIC_OBS_DIM,)
+
+        # Subsequent reset replaces entire history with copies of new initial frame.
+        obs_re, _ = env.reset(seed=1)
+        frames_re = obs_re["actor"].reshape(4, ACTOR_OBS_DIM)
+        for k in range(1, 4):
+            np.testing.assert_allclose(frames_re[k], frames_re[0])
+    finally:
+        env.close()
+
+
+def test_lr_schedules():
+    cfg_cos = train_ppo_history.PPOHistoryConfig(lr=1e-3, lr_schedule="cosine")
+    cfg_lin = train_ppo_history.PPOHistoryConfig(lr=1e-3, lr_schedule="linear")
+    cfg_con = train_ppo_history.PPOHistoryConfig(lr=1e-3, lr_schedule="constant")
+
+    assert math.isclose(train_ppo_history._compute_lr(cfg_cos, 0, 10), 1e-3)
+    assert math.isclose(train_ppo_history._compute_lr(cfg_cos, 5, 10), 5e-4, rel_tol=1e-6)
+    assert math.isclose(train_ppo_history._compute_lr(cfg_cos, 10, 10), 0.0, abs_tol=1e-12)
+    assert math.isclose(train_ppo_history._compute_lr(cfg_lin, 5, 10), 5e-4)
+    assert math.isclose(train_ppo_history._compute_lr(cfg_con, 9, 10), 1e-3)
+
+
+def test_train_ppo_history_smoke_and_resume(tmp_path: Path):
+    out_ckpt = tmp_path / "ppo_hist.pt"
+    train_ppo_history.main([
+        "--total-steps", "64",
+        "--rollout-steps", "64",
+        "--batch-size", "32",
+        "--epochs", "1",
+        "--hidden", "16",
+        "--history-len", "4",
+        "--eval-every", "64",
+        "--eval-episodes", "2",
+        "--save-every", "0",
+        "--num-envs", "1",
+        "--device", "cpu",
+        "--out", str(out_ckpt),
+    ])
+
+    assert out_ckpt.exists()
+    latest_ckpt = tmp_path / "ppo_hist_latest.pt"
+    best_ckpt = tmp_path / "ppo_hist_best.pt"
+    assert latest_ckpt.exists()
+    assert best_ckpt.exists()
+
+    ckpt = torch.load(out_ckpt, map_location="cpu", weights_only=True)
+    assert ckpt["algo"] == "ppo_history"
+    assert ckpt["history_len"] == 4
+    assert ckpt["base_obs_dim"] == ACTOR_OBS_DIM
+    assert ckpt["obs_dim"] == 4 * ACTOR_OBS_DIM
+    assert ckpt["critic_obs_dim"] == CRITIC_OBS_DIM
+    assert ckpt["obs_layout_version"] == OBS_LAYOUT_VERSION
+    assert ckpt["workspace_config"] == ""
+    assert ckpt["global_step"] == 64
+
+    train_ppo_history.main([
+        "--total-steps", "128",
+        "--rollout-steps", "64",
+        "--batch-size", "32",
+        "--epochs", "1",
+        "--hidden", "16",
+        "--history-len", "4",
+        "--eval-every", "64",
+        "--eval-episodes", "2",
+        "--save-every", "0",
+        "--num-envs", "1",
+        "--device", "cpu",
+        "--resume", str(latest_ckpt),
+        "--out", str(out_ckpt),
+    ])
+    resumed_ckpt = torch.load(out_ckpt, map_location="cpu", weights_only=True)
+    assert resumed_ckpt["global_step"] == 128
+
+
+def test_benchmark_end_to_end_and_lag_env(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    ppo_ckpt = tmp_path / "ppo.pt"
+    hist_ckpt = tmp_path / "ppo_hist.pt"
+    out_json = tmp_path / "bench.json"
+
+    train_ppo.main([
+        "--total-steps", "32",
+        "--rollout-steps", "32",
+        "--batch-size", "16",
+        "--epochs", "1",
+        "--hidden", "16",
+        "--eval-every", "0",
+        "--save-every", "0",
+        "--num-envs", "1",
+        "--device", "cpu",
+        "--out", str(ppo_ckpt),
+    ])
+    train_ppo_history.main([
+        "--total-steps", "32",
+        "--rollout-steps", "32",
+        "--batch-size", "16",
+        "--epochs", "1",
+        "--hidden", "16",
+        "--history-len", "4",
+        "--eval-every", "0",
+        "--save-every", "0",
+        "--num-envs", "1",
+        "--device", "cpu",
+        "--out", str(hist_ckpt),
+    ])
+
+    benchmark.main([
+        "--checkpoints", str(ppo_ckpt), str(hist_ckpt),
+        "--dr-episodes", "3",
+        "--nodr-episodes", "2",
+        "--seed", "50000",
+        "--lag-taus", "0.05",
+        "--out-json", str(out_json),
+    ])
+    captured = capsys.readouterr().out
+    assert "| Checkpoint | Algo | H |" in captured
+    assert "| Checkpoint | tau (s) | Legal | Pins | Strike | Peak Track Err (rad) |" in captured
+
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert len(data["results"]) == 2
+    r_ppo, r_hist = data["results"]
+    assert r_ppo["algo"] == "ppo"
+    assert r_ppo["history_len"] == 1
+    assert r_hist["algo"] == "ppo_history"
+    assert r_hist["history_len"] == 4
+
+    for r in (r_ppo, r_hist):
+        for suite in ("NoDR", "DR_heldout"):
+            m = r[suite]
+            assert set(m.keys()) >= {
+                "legal_rate",
+                "hit_rate",
+                "strike_rate",
+                "mean_pins",
+                "mean_return",
+                "median_launch_speed",
+                "median_angle_deg",
+                "end_reasons",
+            }
+        lag = r["LagStress"]["0.05"]
+        assert set(lag.keys()) >= {"strike", "pins", "legal", "peak_tracking_err_rad"}
+
+    # Verify --lag-taus none skips LagStress cleanly.
+    out_json_nolag = tmp_path / "bench_nolag.json"
+    benchmark.main([
+        "--checkpoints", str(hist_ckpt),
+        "--dr-episodes", "1",
+        "--nodr-episodes", "1",
+        "--lag-taus", "none",
+        "--out-json", str(out_json_nolag),
+    ])
+    nolag_data = json.loads(out_json_nolag.read_text(encoding="utf-8"))
+    assert "LagStress" not in nolag_data["results"][0]
+
+    # Verify _LaggedArmEnv tracks 1st-order lag + 12 deg cap.
+    lag_env = benchmark._LaggedArmEnv(tau_s=0.10, max_relative_deg=12.0)
+    try:
+        lag_env.reset(seed=0)
+        q_prev = lag_env.data.qpos[lag_env.ids.active_qpos_addrs].copy()
+        lag_env.step(np.ones(4, dtype=np.float32))
+        q_next = lag_env.data.qpos[lag_env.ids.active_qpos_addrs].copy()
+        max_step = float(np.max(np.abs(q_next - q_prev)))
+        assert max_step <= math.radians(12.0) + 1e-6
+        assert lag_env.peak_tracking_err_rad > 0.0
+    finally:
+        lag_env.close()
+
+
+def test_colab_runner_bundle_and_dry_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    repo_root = Path(__file__).resolve().parents[1]
+    bundle_path = tmp_path / "bundle.tar.gz"
+    colab_runner.build_source_bundle(repo_root, bundle_path)
+    assert bundle_path.exists()
+
+    with tarfile.open(bundle_path, "r:gz") as tf:
+        names = tf.getnames()
+    assert "pyproject.toml" in names
+    assert "uv.lock" in names
+    assert "README.md" in names
+    assert any(n.startswith("src/so101_bowling/") for n in names)
+    assert any(n.startswith("scripts/") for n in names)
+    assert any(n.startswith("configs/") for n in names)
+    assert any(n.startswith("assets/") for n in names)
+    assert not any("__pycache__" in n or n.endswith(".pyc") for n in names)
+
+    cfg_dir = tmp_path / "jobs"
+    dl_dir = tmp_path / "downloads"
+    with pytest.raises(SystemExit) as exc:
+        colab_runner.main([
+            "launch",
+            "--name", "hist-run",
+            "--gpu", "L4",
+            "--high-mem",
+            "--script", "scripts/train_ppo_history.py",
+            "--args", "--config configs/ppo_history.yaml --num-envs auto --out checkpoints/ppo_hist.pt",
+            "--download-dir", str(dl_dir),
+            "--config-dir", str(cfg_dir),
+            "--dry-run",
+        ])
+    assert exc.value.code == 0
+
+    out = capsys.readouterr().out
+    assert "--auth=oauth2" in out
+    assert f"--config {cfg_dir / 'hist-run.json'}" in out
+    assert "--timeout 0" in out
+    assert "stop -s hist-run" in out
+    assert (cfg_dir / "hist-run_bundle.tar.gz").exists()
+    driver_text = (cfg_dir / "hist-run_remote.py").read_text(encoding="utf-8")
+    assert "COLAB_JOB_OK" in driver_text
+    assert "uv" in driver_text
+    assert "sync" in driver_text
+
+
+def test_colab_runner_gpu_fallback_and_always_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import subprocess
+
+    cfg_dir = tmp_path / "jobs"
+    dl_dir = tmp_path / "downloads"
+    calls: list[tuple[list[str], float | None]] = []
+
+    def fake_run_cmd(cmd, *, timeout=None, check=True):
+        cmd_list = list(cmd)
+        calls.append((cmd_list, timeout))
+        if "new" in cmd_list and "L4" in cmd_list:
+            raise subprocess.TimeoutExpired(cmd_list, timeout or 60)
+        if "download" in cmd_list and str(cmd_list[-2]).endswith("manifest.txt"):
+            Path(cmd_list[-1]).parent.mkdir(parents=True, exist_ok=True)
+            Path(cmd_list[-1]).write_text("/content/work/out/fb.log\n", encoding="utf-8")
+        elif "download" in cmd_list:
+            Path(cmd_list[-1]).parent.mkdir(parents=True, exist_ok=True)
+            Path(cmd_list[-1]).write_text("ok\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd_list, 0)
+
+    monkeypatch.setattr(colab_runner, "_run_cmd", fake_run_cmd)
+    monkeypatch.setattr(colab_runner, "_run_streaming_capture", lambda cmd: "ok\nCOLAB_JOB_OK\n")
+
+    with pytest.raises(SystemExit) as exc:
+        colab_runner.main([
+            "launch",
+            "--name", "fb",
+            "--gpu", "L4",
+            "--script", "scripts/train_ppo_history.py",
+            "--args", "--total-steps 64",
+            "--download-dir", str(dl_dir),
+            "--config-dir", str(cfg_dir),
+        ])
+    assert exc.value.code == 0
+
+    new_calls = [(c, t) for c, t in calls if "new" in c]
+    assert len(new_calls) == 2
+    assert "L4" in new_calls[0][0] and new_calls[0][1] == 60
+    assert "T4" in new_calls[1][0] and new_calls[1][1] == 60
+    stop_calls = [c for c, _ in calls if "stop" in c]
+    assert len(stop_calls) >= 2
+    assert (dl_dir / "fb.log").exists()
+
+
+def test_benchmark_sac_td3_dispatch_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import sys
+    import types
+
+    bad_ckpt = tmp_path / "bad_layout.pt"
+    torch.save({"obs_layout_version": 999, "obs_dim": ACTOR_OBS_DIM, "act_dim": 4}, bad_ckpt)
+    with pytest.raises(ValueError, match="obs_layout_version"):
+        benchmark.run_benchmark([str(bad_ckpt)], dr_episodes=1, nodr_episodes=1, lag_taus=[])
+
+    sac_ckpt = tmp_path / "sac.pt"
+    torch.save({"algo": "sac", "obs_layout_version": OBS_LAYOUT_VERSION, "history_len": 1}, sac_ckpt)
+
+    class _DummyActor:
+        def act(self, obs, mean, std, *, deterministic=True):
+            assert obs.shape == (ACTOR_OBS_DIM,)
+            assert deterministic is True
+            return np.zeros(4, dtype=np.float32)
+
+    fake_algos = types.ModuleType("so101_bowling.algos")
+    fake_algos.load_offpolicy_actor = lambda _p: (
+        _DummyActor(),
+        np.zeros(ACTOR_OBS_DIM, dtype=np.float32),
+        np.ones(ACTOR_OBS_DIM, dtype=np.float32),
+    )
+    monkeypatch.setitem(sys.modules, "so101_bowling.algos", fake_algos)
+
+    report = benchmark.run_benchmark([str(sac_ckpt)], dr_episodes=1, nodr_episodes=1, lag_taus=[])
+    assert report["results"][0]["algo"] == "sac"
+
