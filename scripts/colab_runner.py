@@ -163,7 +163,10 @@ has_gpu = bool(shutil.which("nvidia-smi")) and (
     subprocess.run(["nvidia-smi"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 )
 env = os.environ.copy()
-env.setdefault("MUJOCO_GL", "egl" if has_gpu else "osmesa")
+if has_gpu:
+    env.setdefault("MUJOCO_GL", "egl")
+else:
+    env.pop("MUJOCO_GL", None)
 env["PYTHONUNBUFFERED"] = "1"
 
 log_path = OUT_DIR / "{name}.log"
