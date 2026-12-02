@@ -46,11 +46,7 @@ uv run python scripts/eval.py --random --episodes 10 --seed 0
 uv run python scripts/eval.py --checkpoint checkpoints/ppo_best.pt --gui
 ```
 
-Checkpoints are tied to `OBS_LAYOUT_VERSION`; checkpoints from an older observation layout will not load.
-
-## Real-Robot Bridge
-
-All modes run against a simulated dry-run arm unless `--live` is passed. Telemetry is saved as `.npz` under `--out-dir` (default `runs/real`).
+## Real-Robot
 
 ```bash
 # 1. Shadow: small ±0.15 rad steps per joint, compared against sim (confirm joint signs here)
@@ -63,7 +59,7 @@ uv run python scripts/run_real.py replay --checkpoint checkpoints/ppo_best.pt \
 
 # 3. Tandem: closed-loop policy in a sim twin kept in sync with the real arm
 uv run python scripts/run_real.py tandem --checkpoint checkpoints/ppo_best.pt \
-  --live --port /dev/tty.usbmodemXXXX --joint-signs 1,1,1,1,1
+  --live --port /user/tty.usbmodemXXXX --joint-signs 1,1,1,1,1
 ```
 
 `--joint-signs` (5 comma-separated ±1 values) is required for live `replay`/`tandem`; determine them in `shadow` first. `--robot-id` selects the LeRobot calibration (default `aligned_follower`).
