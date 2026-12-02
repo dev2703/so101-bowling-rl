@@ -17,12 +17,6 @@ from so101_bowling import SO101BowlingEnv, parse_policy_cli
 from so101_bowling.policy import ActorCritic, RunningObsNorm, load_resume_checkpoint, save_checkpoint
 
 
-def resolve_device(spec: str) -> torch.device:
-    if spec == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return torch.device(spec)
-
-
 @dataclass(frozen=True)
 class PPOConfig:
     total_steps: int = 500_000
@@ -47,17 +41,6 @@ class PPOConfig:
     eval_every: int = 25_000
     eval_episodes: int = 100
     dr: bool = True
-
-
-def parse_args(argv: list[str] | None = None) -> PPOConfig:
-    return parse_policy_cli(PPOConfig, argv, description="Train PPO on SO101BowlingEnv.")
-
-
-def _ckpt_siblings(out_path: Path) -> tuple[Path, Path]:
-    suffix = out_path.suffix or ".pt"
-    latest_path = out_path.parent / f"{out_path.stem}_latest{suffix}"
-    best_path = out_path.parent / f"{out_path.stem}_best{suffix}"
-    return latest_path, best_path
 
 
 def _sync_rollout_model(rollout_model: ActorCritic, model: ActorCritic) -> None:
@@ -106,7 +89,7 @@ def train(cfg: PPOConfig) -> Path:
     np.random.seed(cfg.seed)
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
-    device = resolve_device(cfg.device)
+    device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if cfg.device == "auto" else cfg.device)
 
     num_envs = max(1, cfg.num_envs)
     envs = eval_env = None
@@ -129,7 +112,8 @@ def train(cfg: PPOConfig) -> Path:
 
         out_path = Path(cfg.out)
         suffix = out_path.suffix or ".pt"
-        latest_path, best_path = _ckpt_siblings(out_path)
+        latest_path = out_path.parent / f"{out_path.stem}_latest{suffix}"
+        best_path = out_path.parent / f"{out_path.stem}_best{suffix}"
 
         global_step = 0
         # (strike rate, mean credited pins, deterministic return), compared lexicographically.
@@ -334,7 +318,7 @@ def train(cfg: PPOConfig) -> Path:
 
 
 def main(argv: list[str] | None = None) -> None:
-    train(parse_args(argv))
+    train(parse_policy_cli(PPOConfig, argv, description="Train PPO on SO101BowlingEnv."))
 
 
 if __name__ == "__main__":
