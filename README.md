@@ -16,7 +16,7 @@ The task is simple push a plastic bowling ball to knock 3-6 bowling pins. The re
 
 ```bash
 uv sync --extra dev
-# Optional: for live SO-101 hardware (LeRobot + Feetech)
+# Optional cmd for plugging in real So101
 uv sync --extra dev --extra hardware
 ```
 
