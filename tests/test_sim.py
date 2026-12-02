@@ -258,17 +258,17 @@ def test_scorer_first_contact_bonus_and_step_penalty() -> None:
 
     zero = np.zeros(4)
     # Stationary approach step -> only -w_step_penalty
-    r_idle = scorer.step_control_reward(paddle, zero, zero, terminated=False)
+    r_idle = scorer.step_control_reward(paddle, zero, zero)
     assert r_idle == pytest.approx(-cfg.w_step_penalty)
 
     # First legal pusher-ball contact awards r_first_contact (+1.0) once
     scorer.update_substep(_make_snap(0.01, paddle_pos=paddle, pusher_ball_contact=True, paddle_ball_surface_dist=0.0))
-    r_contact = scorer.step_control_reward(paddle, zero, zero, terminated=False)
+    r_contact = scorer.step_control_reward(paddle, zero, zero)
     assert r_contact > cfg.r_first_contact - cfg.w_step_penalty
 
     # Second pushing step with zero displacement does not award r_first_contact again
     scorer.update_substep(_make_snap(0.02, paddle_pos=paddle, pusher_ball_contact=True, paddle_ball_surface_dist=0.0))
-    r_push_again = scorer.step_control_reward(paddle, zero, zero, terminated=False)
+    r_push_again = scorer.step_control_reward(paddle, zero, zero)
     assert r_push_again == pytest.approx(-cfg.w_step_penalty)
 
 
@@ -445,8 +445,8 @@ def test_reward_components_sum_to_episode_return() -> None:
 
     scorer = DeliveryScorer(ScorerConfig())
     _advance_to_released(scorer)
-    ep_ret = scorer.step_control_reward((0.3, 0.0, 0.06), np.full(4, 0.5), np.zeros(4), terminated=False)
-    ep_ret += scorer.step_control_reward((0.35, 0.0, 0.06), np.zeros(4), np.full(4, 0.5), terminated=True)
+    ep_ret = scorer.step_control_reward((0.3, 0.0, 0.06), np.full(4, 0.5), np.zeros(4))
+    ep_ret += scorer.step_control_reward((0.35, 0.0, 0.06), np.zeros(4), np.full(4, 0.5))
     legal = scorer.finalize_episode(
         _make_snap(0.10, ball_pos=(0.62, 0.0, 0.052), ball_pin_contacts=(True, True, False), pin_tilts_deg=(60.0, 20.0, 0.0)),
         unresolved_motion=False,

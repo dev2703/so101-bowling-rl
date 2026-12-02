@@ -24,7 +24,6 @@ _UPSTREAM_YELLOW_RGBA = "1 0.82 0.12 1"
 
 @dataclass(frozen=True)
 class SceneEntityIds:
-    active_joint_ids: list[int]
     all_joint_ids: list[int]
     active_qpos_addrs: list[int]
     active_qvel_addrs: list[int]
@@ -115,9 +114,9 @@ def _ensure(parent: ET.Element, tag: str) -> ET.Element:
     return elem if elem is not None else ET.SubElement(parent, tag)
 
 
-def build_scene_xml(cfg: WorkspaceConfig, project_root: str | Path | None = None) -> str:
+def build_scene_xml(cfg: WorkspaceConfig) -> str:
     """Assemble the complete MuJoCo scene XML string combining SO-101 and bowling lane."""
-    root_dir = Path(project_root) if project_root is not None else _REPO_ROOT
+    root_dir = _REPO_ROOT
     mjcf_path = root_dir / cfg.robot.mjcf_path
     pin_mesh_dir = root_dir / cfg.pin.mesh_dir
     body_obj_path = pin_mesh_dir / "bowling_pin_body.obj"
@@ -332,7 +331,6 @@ def get_scene_entity_ids(model: mujoco.MjModel) -> SceneEntityIds:
     table_geom_ids = {geom(n) for n in ("mousepad", "pad_ramp", "desk_back", "desk_front", "desk_left", "desk_right")}
 
     return SceneEntityIds(
-        active_joint_ids=active_joint_ids,
         all_joint_ids=all_joint_ids,
         active_qpos_addrs=[int(model.jnt_qposadr[j]) for j in active_joint_ids],
         active_qvel_addrs=[int(model.jnt_dofadr[j]) for j in active_joint_ids],
