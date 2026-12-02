@@ -8,13 +8,19 @@ import time
 
 import numpy as np
 
-from so101_bowling import SO101BowlingEnv
-from so101_bowling.policy import load_actor
+from so101_bowling import SO101BowlingEnv, load_config
+from so101_bowling.policy import load_any_actor
+
+try:
+    from scripts.train_ppo_history import ActorHistoryWrapper
+except ImportError:
+    from train_ppo_history import ActorHistoryWrapper
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Evaluate a PPO checkpoint or random policy.")
-    p.add_argument("--checkpoint", type=str, default=None, help="Path to .pt checkpoint from scripts/train.py.")
+    p = argparse.ArgumentParser(description="Evaluate a trained checkpoint (PPO, PPO-History, SAC, TD3) or random policy.")
+    p.add_argument("--checkpoint", type=str, default=None, help="Path to .pt checkpoint.")
+    p.add_argument("--workspace-config", type=str, default=None, help="Path to workspace YAML config.")
     p.add_argument("--random", action="store_true", help="Run a uniform random policy.")
     p.add_argument("--episodes", type=int, default=10)
     p.add_argument("--seed", type=int, default=0)
@@ -37,23 +43,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def evaluate(args: argparse.Namespace) -> dict[str, object]:
     use_random = args.random or args.checkpoint is None
-    actor = obs_mean = obs_std = None
-    if not use_random:
-        actor, obs_mean, obs_std = load_actor(args.checkpoint)
-
     rng = np.random.default_rng(args.seed)
-    env = SO101BowlingEnv(seed=args.seed, dr=args.dr)
-    if not use_random:
-        env_obs_dim = env.observation_space["actor"].shape[0]
-        if obs_mean.shape != (env_obs_dim,):
-            raise ValueError(
-                f"Checkpoint expects {obs_mean.shape[0]}D actor observations, but the env returns {env_obs_dim}D"
-            )
+    ws_cfg = load_config(args.workspace_config)
+    base_env = SO101BowlingEnv(cfg=ws_cfg, seed=args.seed, dr=args.dr)
+    env: SO101BowlingEnv | ActorHistoryWrapper = base_env
+    actor = obs_mean = obs_std = None
     viewer = None
-    if args.gui:
-        import mujoco.viewer
-
-        viewer = mujoco.viewer.launch_passive(env.model, env.data)
 
     returns: list[float] = []
     legals: list[bool] = []
@@ -62,6 +57,22 @@ def evaluate(args: argparse.Namespace) -> dict[str, object]:
     reasons: Counter[str] = Counter()
 
     try:
+        if not use_random:
+            actor, obs_mean, obs_std, meta = load_any_actor(
+                args.checkpoint, expected_layout_version=base_env.obs_layout_version
+            )
+            if meta["history_len"] > 1:
+                env = ActorHistoryWrapper(base_env, history_len=meta["history_len"])
+            env_obs_dim = env.observation_space["actor"].shape[0]
+            if obs_mean.shape != (env_obs_dim,):
+                raise ValueError(
+                    f"Checkpoint expects {obs_mean.shape[0]}D actor observations, but the env returns {env_obs_dim}D"
+                )
+        if args.gui:
+            import mujoco.viewer
+
+            viewer = mujoco.viewer.launch_passive(base_env.model, base_env.data)
+
         for ep in range(args.episodes):
             obs, _ = env.reset(seed=args.seed + ep)
             ep_ret = 0.0
@@ -84,7 +95,7 @@ def evaluate(args: argparse.Namespace) -> dict[str, object]:
                     if not viewer.is_running():
                         return {}
                     viewer.sync()
-                    rem = env._control_dt - (time.perf_counter() - t_step)
+                    rem = base_env._control_dt - (time.perf_counter() - t_step)
                     if rem > 0.0:
                         time.sleep(rem)
 
@@ -113,6 +124,7 @@ def evaluate(args: argparse.Namespace) -> dict[str, object]:
     finally:
         if viewer is not None:
             viewer.close()
+        env.close()
 
     summary = {
         "episodes": len(returns),

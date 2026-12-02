@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -114,10 +115,10 @@ class ActorCritic(nn.Module):
         return action, logp, ent, self.value(critic_x)
 
 
-def _check_layout_version(ckpt: dict) -> None:
+def _check_layout_version(ckpt: dict, expected_version: int = OBS_LAYOUT_VERSION) -> None:
     version = ckpt.get("obs_layout_version")
-    if version != OBS_LAYOUT_VERSION:
-        raise ValueError(f"Checkpoint obs_layout_version must be {OBS_LAYOUT_VERSION}, got {version!r}")
+    if isinstance(version, bool) or version != expected_version:
+        raise ValueError(f"Checkpoint obs_layout_version must be {expected_version}, got {version!r}")
 
 
 def save_checkpoint(
@@ -132,6 +133,8 @@ def save_checkpoint(
     cfg_dict: dict,
     global_step: int,
     best_score: tuple[float, float, float],
+    *,
+    obs_layout_version: int = OBS_LAYOUT_VERSION,
 ) -> None:
     """Save deployable actor weights and stats plus full critic/resume state."""
     path = Path(path)
@@ -143,7 +146,7 @@ def save_checkpoint(
         stats[f"{prefix}obs_count"] = float(norm.count)
     torch.save(
         {
-            "obs_layout_version": OBS_LAYOUT_VERSION,
+            "obs_layout_version": int(obs_layout_version),
             "actor_state_dict": {k: v.detach().cpu() for k, v in model.actor.state_dict().items()},
             "critic_state_dict": {k: v.detach().cpu() for k, v in model.critic.state_dict().items()},
             "optimizer_state_dict": opt.state_dict(),
@@ -159,10 +162,12 @@ def save_checkpoint(
     )
 
 
-def load_actor(ckpt_path: str | Path) -> tuple[Actor, np.ndarray, np.ndarray]:
+def load_actor(
+    ckpt_path: str | Path, *, expected_layout_version: int = OBS_LAYOUT_VERSION
+) -> tuple[Actor, np.ndarray, np.ndarray]:
     """Return (eval-mode actor, obs mean, obs std) from a checkpoint."""
     ckpt = torch.load(Path(ckpt_path), map_location="cpu", weights_only=True)
-    _check_layout_version(ckpt)
+    _check_layout_version(ckpt, expected_layout_version)
     obs_dim, act_dim = ckpt["obs_dim"], ckpt["act_dim"]
     hidden = int(ckpt.get("args", {}).get("hidden", 128))
     actor = Actor(obs_dim, act_dim, hidden=hidden)
@@ -176,6 +181,46 @@ def load_actor(ckpt_path: str | Path) -> tuple[Actor, np.ndarray, np.ndarray]:
     return actor.eval(), mean, std
 
 
+def load_any_actor(
+    ckpt_path: str | Path, *, expected_layout_version: int | None = None
+) -> tuple[nn.Module, np.ndarray, np.ndarray, dict[str, Any]]:
+    """Load an eval-mode actor (PPO, PPO-History, SAC, or TD3) plus checkpoint metadata."""
+    ckpt = torch.load(Path(ckpt_path), map_location="cpu", weights_only=True)
+    if expected_layout_version is not None:
+        _check_layout_version(ckpt, expected_layout_version)
+    else:
+        raw_ver = ckpt.get("obs_layout_version")
+        if isinstance(raw_ver, bool) or not isinstance(raw_ver, int):
+            raise ValueError(f"Checkpoint obs_layout_version must be an int, got {raw_ver!r}")
+    version = int(ckpt["obs_layout_version"])
+    algo = str(ckpt.get("algo", "ppo"))
+    args_dict = ckpt.get("args", {}) if isinstance(ckpt.get("args"), dict) else {}
+    raw_hist = ckpt.get("history_len")
+    if raw_hist is None:
+        raw_hist = args_dict.get("history_len", 1)
+    history_len = 1 if raw_hist is None else int(raw_hist)
+    if history_len < 1:
+        raise ValueError(f"Checkpoint history_len must be >= 1, got {history_len!r}")
+
+    if algo in ("sac", "td3"):
+        from so101_bowling.algos import load_offpolicy_actor
+
+        actor, mean, std = load_offpolicy_actor(ckpt_path)
+    elif algo in ("ppo", "ppo_history"):
+        actor, mean, std = load_actor(ckpt_path, expected_layout_version=version)
+    else:
+        raise ValueError(f"Unsupported checkpoint algo: {algo!r}")
+
+    raw_ws = ckpt.get("workspace_config", args_dict.get("workspace_config", ""))
+    meta: dict[str, Any] = {
+        "algo": algo,
+        "history_len": history_len,
+        "obs_layout_version": version,
+        "workspace_config": "" if raw_ws is None else str(raw_ws),
+    }
+    return actor, mean, std, meta
+
+
 def load_resume_checkpoint(
     ckpt_path: str | Path,
     model: ActorCritic,
@@ -183,10 +228,12 @@ def load_resume_checkpoint(
     actor_norm: RunningObsNorm,
     critic_norm: RunningObsNorm,
     device: torch.device | str,
+    *,
+    expected_layout_version: int = OBS_LAYOUT_VERSION,
 ) -> tuple[int, tuple[float, float, float]]:
     """Restore weights, optimizer, and both normalizers; return (global_step, best_score)."""
     ckpt = torch.load(Path(ckpt_path), map_location=device, weights_only=True)
-    _check_layout_version(ckpt)
+    _check_layout_version(ckpt, expected_layout_version)
     dims = (ckpt.get("obs_dim"), ckpt.get("critic_obs_dim"))
     expected = (actor_norm.mean.size, critic_norm.mean.size)
     if dims != expected:

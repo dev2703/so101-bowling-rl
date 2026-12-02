@@ -18,10 +18,14 @@ if _SCRIPTS_DIR not in sys.path:
 
 import benchmark
 import colab_runner
+import eval as eval_script
 import train as train_ppo
 import train_ppo_history
+import train_sac
+import train_td3
 from so101_bowling import SO101BowlingEnv
 from so101_bowling.env import ACTOR_OBS_DIM, CRITIC_OBS_DIM, OBS_LAYOUT_VERSION
+from so101_bowling.policy import load_any_actor
 
 
 def test_actor_history_wrapper_stacking_and_reset_padding():
@@ -335,4 +339,150 @@ def test_benchmark_sac_td3_dispatch_and_validation(tmp_path: Path, monkeypatch: 
 
     report = benchmark.run_benchmark([str(sac_ckpt)], dr_episodes=1, nodr_episodes=1, lag_taus=[])
     assert report["results"][0]["algo"] == "sac"
+
+
+def test_ppo_v4_6pin_smoke_resume_and_eval(tmp_path: Path):
+    ws6 = str(Path(__file__).resolve().parents[1] / "configs" / "workspace_hard_6pin.yaml")
+    out_ckpt = tmp_path / "ppo_v4.pt"
+    train_ppo.main([
+        "--workspace-config", ws6,
+        "--total-steps", "32",
+        "--rollout-steps", "32",
+        "--batch-size", "16",
+        "--epochs", "1",
+        "--hidden", "16",
+        "--eval-every", "32",
+        "--eval-episodes", "2",
+        "--save-every", "0",
+        "--num-envs", "1",
+        "--device", "cpu",
+        "--out", str(out_ckpt),
+    ])
+
+    payload = torch.load(out_ckpt, map_location="cpu", weights_only=True)
+    assert payload["obs_layout_version"] == 4
+    assert payload["obs_dim"] == 53
+    assert payload["critic_obs_dim"] == 132
+    assert payload["global_step"] == 32
+
+    train_ppo.main([
+        "--workspace-config", ws6,
+        "--total-steps", "64",
+        "--rollout-steps", "32",
+        "--batch-size", "16",
+        "--epochs", "1",
+        "--hidden", "16",
+        "--eval-every", "0",
+        "--save-every", "0",
+        "--num-envs", "1",
+        "--device", "cpu",
+        "--resume", str(tmp_path / "ppo_v4_latest.pt"),
+        "--out", str(out_ckpt),
+    ])
+    resumed = torch.load(out_ckpt, map_location="cpu", weights_only=True)
+    assert resumed["obs_layout_version"] == 4
+    assert resumed["global_step"] == 64
+
+    summary = eval_script.evaluate(
+        eval_script.parse_args(["--workspace-config", ws6, "--checkpoint", str(out_ckpt), "--episodes", "2"])
+    )
+    assert summary["episodes"] == 2
+
+    with pytest.raises(ValueError, match="obs_layout_version"):
+        eval_script.evaluate(eval_script.parse_args(["--checkpoint", str(out_ckpt), "--episodes", "1"]))
+
+
+def test_ppo_history_v4_6pin_smoke_resume_and_eval(tmp_path: Path):
+    ws6 = str(Path(__file__).resolve().parents[1] / "configs" / "workspace_hard_6pin.yaml")
+    out_ckpt = tmp_path / "ppo_hist_v4.pt"
+    train_ppo_history.main([
+        "--workspace-config", ws6,
+        "--total-steps", "32",
+        "--rollout-steps", "32",
+        "--batch-size", "16",
+        "--epochs", "1",
+        "--hidden", "16",
+        "--history-len", "4",
+        "--eval-every", "32",
+        "--eval-episodes", "2",
+        "--save-every", "0",
+        "--num-envs", "1",
+        "--device", "cpu",
+        "--out", str(out_ckpt),
+    ])
+
+    payload = torch.load(out_ckpt, map_location="cpu", weights_only=True)
+    assert payload["algo"] == "ppo_history"
+    assert payload["obs_layout_version"] == 4
+    assert payload["base_obs_dim"] == 53
+    assert payload["obs_dim"] == 212
+    assert payload["critic_obs_dim"] == 132
+
+    train_ppo_history.main([
+        "--workspace-config", ws6,
+        "--total-steps", "64",
+        "--rollout-steps", "32",
+        "--batch-size", "16",
+        "--epochs", "1",
+        "--hidden", "16",
+        "--history-len", "4",
+        "--eval-every", "0",
+        "--save-every", "0",
+        "--num-envs", "1",
+        "--device", "cpu",
+        "--resume", str(tmp_path / "ppo_hist_v4_latest.pt"),
+        "--out", str(out_ckpt),
+    ])
+    assert torch.load(out_ckpt, map_location="cpu", weights_only=True)["global_step"] == 64
+
+    summary = eval_script.evaluate(
+        eval_script.parse_args(["--workspace-config", ws6, "--checkpoint", str(out_ckpt), "--episodes", "2"])
+    )
+    assert summary["episodes"] == 2
+
+
+def test_eval_and_load_any_actor_dispatch_sac_and_td3(tmp_path: Path):
+    sac_ckpt = tmp_path / "sac_smoke.pt"
+    td3_ckpt = tmp_path / "td3_smoke.pt"
+
+    train_sac.main([
+        "--total-steps", "32",
+        "--num-envs", "1",
+        "--learning-starts", "16",
+        "--batch-size", "16",
+        "--utd", "0.5",
+        "--hidden", "16",
+        "--eval-every", "0",
+        "--save-every", "0",
+        "--buffer-size", "256",
+        "--device", "cpu",
+        "--out", str(sac_ckpt),
+    ])
+    train_td3.main([
+        "--total-steps", "32",
+        "--num-envs", "1",
+        "--learning-starts", "16",
+        "--batch-size", "16",
+        "--utd", "0.5",
+        "--hidden", "16",
+        "--eval-every", "0",
+        "--save-every", "0",
+        "--buffer-size", "256",
+        "--device", "cpu",
+        "--out", str(td3_ckpt),
+    ])
+
+    for algo_name, ckpt in (("sac", sac_ckpt), ("td3", td3_ckpt)):
+        actor, mean, std, meta = load_any_actor(ckpt, expected_layout_version=OBS_LAYOUT_VERSION)
+        assert meta["algo"] == algo_name
+        assert meta["history_len"] == 1
+        assert meta["obs_layout_version"] == OBS_LAYOUT_VERSION
+        assert mean.shape == std.shape == (ACTOR_OBS_DIM,)
+        assert actor.act(np.zeros(ACTOR_OBS_DIM, dtype=np.float32), mean, std).shape == (4,)
+
+        summary = eval_script.evaluate(
+            eval_script.parse_args(["--checkpoint", str(ckpt), "--episodes", "2"])
+        )
+        assert summary["episodes"] == 2
+
 

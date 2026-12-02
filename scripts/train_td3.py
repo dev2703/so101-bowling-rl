@@ -40,7 +40,7 @@ class TD3Config:
     learning_starts: int = 8_000
     batch_size: int = 256
     # Gradient updates per collected environment transition (utd * num_envs per vector step).
-    utd: int = 1
+    utd: float = 1.0
     gamma: float = 0.99
     tau: float = 0.005
     actor_lr: float = 3e-4

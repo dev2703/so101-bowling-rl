@@ -40,7 +40,7 @@ class SACConfig:
     learning_starts: int = 8_000
     batch_size: int = 256
     # Gradient updates per collected environment transition (utd * num_envs per vector step).
-    utd: int = 1
+    utd: float = 1.0
     gamma: float = 0.99
     tau: float = 0.005
     actor_lr: float = 3e-4
@@ -244,7 +244,7 @@ def train(cfg: SACConfig) -> Path:
                 sps = (global_step - start_step) / max(1e-6, perf_counter() - t0)
                 print(
                     f"step={global_step:7d}/{cfg.total_steps} eps={tracker.count:4d} {tracker.summary()} "
-                    f"alpha={float(log_alpha.exp()):.3f} buf={buffer.size} sps={sps:.0f}",
+                    f"alpha={float(log_alpha.detach().exp()):.3f} buf={buffer.size} sps={sps:.0f}",
                     flush=True,
                 )
                 next_log_step = global_step + log_every

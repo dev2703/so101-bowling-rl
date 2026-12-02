@@ -13,7 +13,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from so101_bowling import SO101BowlingEnv, parse_policy_cli
+from so101_bowling import SO101BowlingEnv, load_config, obs_layout_version, parse_policy_cli
+from so101_bowling.env import OBS_LAYOUT_VERSION
 from so101_bowling.policy import ActorCritic, RunningObsNorm, load_resume_checkpoint, save_checkpoint
 
 
@@ -41,6 +42,7 @@ class PPOConfig:
     eval_every: int = 25_000
     eval_episodes: int = 100
     dr: bool = True
+    workspace_config: str = ""
 
 
 def _sync_rollout_model(rollout_model: ActorCritic, model: ActorCritic) -> None:
@@ -49,13 +51,13 @@ def _sync_rollout_model(rollout_model: ActorCritic, model: ActorCritic) -> None:
     rollout_model.eval()
 
 
-def _make_env(dr: bool) -> SO101BowlingEnv:
+def _make_env(dr: bool, workspace_config: str = "") -> SO101BowlingEnv:
     """Top-level so AsyncVectorEnv workers can unpickle it under the spawn start method."""
-    return SO101BowlingEnv(dr=dr)
+    return SO101BowlingEnv(cfg=load_config(workspace_config or None), dr=dr)
 
 
 def _make_vector_env(cfg: PPOConfig, num_envs: int) -> gym.vector.VectorEnv:
-    env_fns = [partial(_make_env, dr=cfg.dr) for _ in range(num_envs)]
+    env_fns = [partial(_make_env, dr=cfg.dr, workspace_config=cfg.workspace_config) for _ in range(num_envs)]
     vector_cls = gym.vector.AsyncVectorEnv if num_envs > 1 else gym.vector.SyncVectorEnv
     return vector_cls(env_fns, autoreset_mode=gym.vector.AutoresetMode.SAME_STEP)
 
@@ -89,6 +91,8 @@ def train(cfg: PPOConfig) -> Path:
     rng = np.random.default_rng(cfg.seed)
     device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if cfg.device == "auto" else cfg.device)
 
+    ws_cfg = load_config(cfg.workspace_config or None)
+    layout_version = obs_layout_version(ws_cfg)
     num_envs = max(1, cfg.num_envs)
     envs = eval_env = None
     try:
@@ -118,13 +122,14 @@ def train(cfg: PPOConfig) -> Path:
         best_score = (-float("inf"),) * 3
         if cfg.resume:
             global_step, best_score = load_resume_checkpoint(
-                cfg.resume, model, opt, actor_norm, critic_norm, device
+                cfg.resume, model, opt, actor_norm, critic_norm, device, expected_layout_version=layout_version
             )
 
         def save(path: Path) -> None:
+            extra = {"obs_layout_version": layout_version} if layout_version != OBS_LAYOUT_VERSION else {}
             save_checkpoint(
                 path, model, opt, actor_norm, critic_norm, actor_obs_dim, critic_obs_dim, act_dim,
-                asdict(cfg), global_step, best_score,
+                asdict(cfg), global_step, best_score, **extra,
             )
 
         steps_per_env = max(1, cfg.rollout_steps // num_envs)
@@ -137,7 +142,7 @@ def train(cfg: PPOConfig) -> Path:
         next_save_step = ((global_step // cfg.save_every) + 1) * cfg.save_every if cfg.save_every > 0 else 0
         next_eval_step = ((global_step // cfg.eval_every) + 1) * cfg.eval_every if cfg.eval_every > 0 else 0
         if cfg.eval_every > 0:
-            eval_env = SO101BowlingEnv(dr=cfg.dr)
+            eval_env = SO101BowlingEnv(cfg=ws_cfg, dr=cfg.dr)
 
         actor_obs_buf = torch.empty((steps_per_env, num_envs, actor_obs_dim), dtype=torch.float32)
         critic_obs_buf = torch.empty((steps_per_env, num_envs, critic_obs_dim), dtype=torch.float32)

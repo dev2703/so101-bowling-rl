@@ -243,7 +243,13 @@ def train(cfg: PPOHistoryConfig) -> Path:
             if ckpt_hist is not None and int(ckpt_hist) != cfg.history_len:
                 raise ValueError(f"Cannot resume: checkpoint history_len={ckpt_hist} != {cfg.history_len}")
             global_step, best_score = load_resume_checkpoint(
-                cfg.resume, model, opt, actor_norm, critic_norm, device
+                cfg.resume,
+                model,
+                opt,
+                actor_norm,
+                critic_norm,
+                device,
+                expected_layout_version=obs_layout_version,
             )
 
         def save(path: Path) -> None:
