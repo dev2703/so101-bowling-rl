@@ -17,6 +17,7 @@ from so101_bowling import (
     ACTOR_OBS_DIM,
     CRITIC_OBS_DIM,
     OBS_LAYOUT_VERSION,
+    SCENE_PRESETS,
     DeliveryPhase,
     DeliveryScorer,
     SO101BowlingEnv,
@@ -1201,3 +1202,469 @@ def test_actor_act_normalizes_clips_and_samples() -> None:
     samples = [actor.act(obs, mean, std, deterministic=False) for _ in range(8)]
     assert all(np.all(np.isfinite(s)) and np.all(np.abs(s) <= 1.0) for s in samples)
     assert any(not np.array_equal(s, samples[0]) for s in samples[1:])
+
+
+# ---------------------------------------------------------------------------
+# Variable pins, obstacle, servo physics, scene presets and perception DR
+# ---------------------------------------------------------------------------
+
+HARD_3PIN = REPO_ROOT / "configs" / "workspace_hard_3pin.yaml"
+HARD_6PIN = REPO_ROOT / "configs" / "workspace_hard_6pin.yaml"
+
+
+def _with_dr(cfg, **kw):
+    return replace(cfg, dr=replace(cfg.dr, **kw))
+
+
+def _model_fields(env: SO101BowlingEnv) -> dict[str, np.ndarray]:
+    m = env.model
+    names = (
+        "body_mass", "body_inertia", "body_pos", "pair_friction", "geom_friction", "geom_size",
+        "geom_rbound", "geom_aabb", "geom_solref", "geom_contype", "geom_conaffinity",
+        "actuator_gainprm", "actuator_biasprm", "actuator_forcerange",
+        "dof_damping", "dof_frictionloss", "dof_armature",
+    )
+    out = {n: getattr(m, n).copy() for n in names}
+    out["gravity"] = m.opt.gravity.copy()
+    return out
+
+
+def _pin_snap(n: int, t: float, *, ball_pin=None, pin_pin=None, tilts=None, ball_pos=(0.28, 0.0, 0.052),
+              ball_vel=(0.0, 0.0, 0.0), pusher=False, surface=0.10, arm_obstacle=False, pins=None):
+    tilts = np.zeros(n) if tilts is None else np.asarray(tilts, dtype=float)
+    ups = np.stack([np.sin(np.radians(tilts)), np.zeros(n), np.cos(np.radians(tilts))], axis=1)
+    return SubstepSnapshot(
+        t=t,
+        paddle_pos=np.array((0.15, 0.0, 0.06)),
+        ball_pos=np.array(ball_pos, dtype=float),
+        ball_vel=np.array(ball_vel, dtype=float),
+        pin_positions=np.array(pins, dtype=float),
+        pin_up_vectors=ups,
+        pin_speeds=np.zeros(n),
+        max_arm_x=0.15,
+        pusher_ball_contact=pusher,
+        other_arm_ball_contact=False,
+        arm_pin_contact=False,
+        table_slam=False,
+        ball_pin_contacts=tuple(ball_pin) if ball_pin is not None else (False,) * n,
+        pin_pin_contacts=np.zeros((n, n), dtype=bool) if pin_pin is None else pin_pin,
+        paddle_ball_surface_dist=surface,
+        arm_obstacle_contact=arm_obstacle,
+    )
+
+
+PINS6 = ((0.70, 0.0, 0.0), (0.66, -0.05, 0.0), (0.66, 0.05, 0.0), (0.75, -0.10, 0.0), (0.75, 0.0, 0.0), (0.75, 0.10, 0.0))
+
+
+def _release_multi(scorer: DeliveryScorer, pins, mask=None) -> None:
+    n = len(pins)
+    ups = np.tile((0.0, 0.0, 1.0), (n, 1))
+    scorer.reset(np.array((0.28, 0.0, 0.052)), np.array(pins), ups,
+                 paddle_init_pos=np.array((0.15, 0.0, 0.06)), pin_active_mask=mask)
+    scorer.update_substep(_pin_snap(n, 0.01, pins=pins, pusher=True, surface=0.0))
+    scorer.update_substep(_pin_snap(n, 0.02, pins=pins, pusher=True, surface=0.0,
+                                    ball_pos=(0.35, 0.0, 0.052), ball_vel=(0.8, 0.0, 0.0)))
+    t = 0.022
+    for _ in range(15):
+        scorer.update_substep(_pin_snap(n, t, pins=pins, ball_pos=(0.45, 0.0, 0.052), ball_vel=(0.8, 0.0, 0.0)))
+        t += 0.002
+    assert scorer.phase == DeliveryPhase.RELEASED
+
+
+def test_default_and_hard_3pin_keep_v3_layout() -> None:
+    env = SO101BowlingEnv(seed=0)
+    assert env.obs_layout_version == OBS_LAYOUT_VERSION == 3
+    assert env.observation_space["actor"].shape == (ACTOR_OBS_DIM,) == (37,)
+    assert env.observation_space["critic"].shape == (CRITIC_OBS_DIM,) == (69,)
+    assert env.n_pins == 3 and env.ids.obstacle_body_id is None
+    assert load_config().pin.max_pins == 3 and not load_config().dr.use_pin_mask
+
+    hard = SO101BowlingEnv(load_config(HARD_3PIN))
+    assert hard.obs_layout_version == 3 and hard.n_pins == 3
+    obs, _ = hard.reset(seed=4)
+    assert obs["actor"].shape == (37,) and obs["critic"].shape == (69,)
+    assert hard._dr_params.shape == (16,)
+
+
+def test_scorer_six_pins_head_selection_strike_and_critic_state() -> None:
+    scorer = DeliveryScorer(ScorerConfig())
+    _release_multi(scorer, PINS6)
+    # Frontmost pin (min x) is the head, even when it is not slot 0.
+    assert scorer.head_pin_index in (1, 2) and scorer.n_active == 6
+    cs = scorer.critic_state(0.5)
+    assert cs.shape == (18,) and cs.dtype == np.float32
+
+    # Ball hits slot 0 only; a pin-pin chain 0-1, 1-3, 3-4 spreads credit transitively (fixed point).
+    chain = np.zeros((6, 6), dtype=bool)
+    chain[0, 1] = chain[3, 1] = chain[4, 3] = True
+    scorer.update_substep(_pin_snap(6, 0.06, pins=PINS6, ball_pin=(True, False, False, False, False, False),
+                                    pin_pin=chain, ball_pos=(0.6, 0.0, 0.052), ball_vel=(0.8, 0.0, 0.0)))
+    assert scorer.pin_impacted.tolist() == [True, True, False, True, True, False]
+    cs = scorer.critic_state(0.5)
+    assert cs[12:18].tolist() == [1.0, 1.0, 0.0, 1.0, 1.0, 0.0]
+
+    final = _pin_snap(6, 0.2, pins=PINS6, tilts=(80, 80, 0, 80, 80, 0), ball_pos=(0.8, 0.0, 0.052))
+    out = scorer.finalize_episode(final, False)
+    assert out.credited_pins == 4 and not out.legal_strike
+
+    strike = DeliveryScorer(ScorerConfig())
+    _release_multi(strike, PINS6)
+    strike.update_substep(_pin_snap(6, 0.06, pins=PINS6, ball_pin=(True,) * 6, ball_pos=(0.6, 0.0, 0.052)))
+    out = strike.finalize_episode(_pin_snap(6, 0.2, pins=PINS6, tilts=(80,) * 6, ball_pos=(0.8, 0.0, 0.052)), False)
+    assert out.credited_pins == 6 and out.legal_strike
+    assert out.pin_reward == pytest.approx(6 * strike.config.r_pin_credit + strike.config.r_strike_bonus)
+
+
+def test_scorer_split_mask_ignores_inactive_pins() -> None:
+    pins = ((0.70, -0.12, 0.0), (0.70, 0.12, 0.0), (-1.5, -1.5, -1.0), (-1.5, -1.1, -1.0))
+    mask = np.array((True, True, False, False))
+    scorer = DeliveryScorer(ScorerConfig())
+    _release_multi(scorer, pins, mask)
+    # Aim at the centroid of active pins only, head is the frontmost active pin.
+    np.testing.assert_allclose(scorer.u_aim, (1.0, 0.0), atol=1e-12)
+    assert scorer.head_pin_index == 0 and scorer.n_active == 2
+    assert scorer.critic_state(1.0).shape == (14,)
+
+    # Contacts reported on inactive slots are ignored, including via pin-pin propagation.
+    c = np.zeros((4, 4), dtype=bool)
+    c[0, 2] = True
+    scorer.update_substep(_pin_snap(4, 0.06, pins=pins, ball_pin=(True, True, True, True), pin_pin=c,
+                                    ball_pos=(0.6, 0.0, 0.052)))
+    assert scorer.pin_impacted.tolist() == [True, True, False, False]
+    final = _pin_snap(4, 0.2, pins=pins, tilts=(80, 80, 80, 80), ball_pos=(0.8, 0.0, 0.052))
+    out = scorer.finalize_episode(final, False)
+    assert out.credited_pins == 2 and out.legal_strike and out.off_table_pins == 0
+
+    with pytest.raises(ValueError, match="pin_active_mask"):
+        scorer.reset(np.zeros(3), np.array(pins), np.tile((0.0, 0.0, 1.0), (4, 1)), pin_active_mask=[True])
+
+
+def test_scorer_arm_obstacle_contact_is_illegal() -> None:
+    scorer = DeliveryScorer(ScorerConfig())
+    _reset_scorer(scorer)
+    snap = _make_snap(0.01)
+    snap.arm_obstacle_contact = True
+    scorer.update_substep(snap)
+    assert scorer.phase == DeliveryPhase.INVALID and scorer.invalid_reason == "arm_obstacle_contact"
+    out = scorer.finalize_episode(_make_snap(0.02), False)
+    assert out.penalty_reward == scorer.config.r_illegal_penalty
+
+
+def test_six_pin_presets_upright_non_overlapping_and_masked_obs() -> None:
+    cfg = load_config(HARD_6PIN)
+    env = SO101BowlingEnv(cfg)
+    assert env.obs_layout_version == 4 and env.n_pins == 6
+    assert env.observation_space["actor"].shape == (53,)
+    assert env.observation_space["critic"].shape == (env.critic_obs_dim,)
+    belly = cfg.pin.belly_radius
+    x_max = cfg.table.desk_x_range[1] - 0.05
+    y_max = cfg.table.desk_y_range[1] - 0.05
+    counts, presets, obstacles = set(), set(), 0
+    for seed in range(100):
+        obs, _ = env.reset(seed=seed)
+        presets.add(env._scene_preset)
+        active = env._pin_active
+        n = int(active.sum())
+        counts.add(n)
+        assert 1 <= n <= 6 and env.scorer.n_active == n
+        pos = env.data.xpos[env.ids.pin_body_ids]
+        up = env.data.xmat[env.ids.pin_body_ids, 8]
+        tilt = np.degrees(np.arccos(np.clip(up[active], -1.0, 1.0)))
+        assert np.all(tilt <= cfg.dr.pin_init_tilt_deg + 0.2), seed
+        xy = pos[active, :2]
+        d = np.hypot(*(xy[:, None] - xy[None, :]).transpose(2, 0, 1)) + np.eye(n)
+        assert np.all(d >= 2.0 * belly), seed
+        # Placement is clamped exactly; settling on the desk may move a pin by a fraction of a mm.
+        assert np.all(xy[:, 0] <= x_max + 1e-3) and np.all(np.abs(xy[:, 1]) <= y_max + 1e-3), seed
+        assert not env._last_snapshot.pin_pin_contacts.any(), seed
+        # Parked slots sit motionless off-table with collisions disabled.
+        np.testing.assert_allclose(pos[~active, 2], -1.0)
+        for slot in np.flatnonzero(~active):
+            assert not env.model.geom_contype[env._pin_geom_arrays[slot]].any()
+        # Actor and critic hide inactive slots behind the mask.
+        actor, critic = obs["actor"], obs["critic"]
+        assert obs["actor"].shape == (53,) and obs["critic"].shape == (env.critic_obs_dim,)
+        pins_xy = actor[26:38].reshape(6, 2)
+        assert np.all(pins_xy[~active] == 0.0) and np.array_equal(actor[38:44], active.astype(np.float32))
+        assert np.array_equal(critic[21:39].reshape(6, 3)[~active], np.zeros((int((~active).sum()), 3)))
+        ob = actor[48:52]
+        obstacles += int(ob[3] == 1.0)
+        if ob[3]:
+            assert 0.46 <= ob[0] <= 0.57 and 0.07 <= abs(ob[1]) <= 0.16 and 0.015 <= ob[2] <= 0.03
+            assert np.all(np.hypot(*(xy - ob[:2]).T) >= belly + ob[2])
+        else:
+            assert np.all(ob == 0.0)
+    assert counts == {1, 2, 3, 4, 5, 6}
+    assert presets == set(cfg.dr.scene_presets) == set(SCENE_PRESETS)
+    assert 15 <= obstacles <= 55
+
+
+@pytest.mark.parametrize("path", [HARD_3PIN, HARD_6PIN])
+def test_hard_configs_zero_action_episodes_time_out_and_parked_pins_stay_put(path: Path) -> None:
+    env = SO101BowlingEnv(load_config(path))
+    zero = np.zeros(4, dtype=np.float32)
+    for seed in range(6):
+        env.reset(seed=seed)
+        parked = env.data.xpos[env.ids.pin_body_ids][~env._pin_active].copy()
+        ball0 = env.data.xpos[env.ids.ball_body_id, :2].copy()
+        while True:
+            obs, _, done, _, info = env.step(zero)
+            assert np.isfinite(obs["actor"]).all() and np.isfinite(obs["critic"]).all()
+            if done:
+                break
+        assert info["end_reason"] == "delivery_timeout" and info["active_pins"] == env.scorer.n_active, seed
+        assert np.hypot(*(env.data.xpos[env.ids.ball_body_id, :2] - ball0)) < 0.0075, seed
+        np.testing.assert_allclose(env.data.xpos[env.ids.pin_body_ids][~env._pin_active], parked, atol=1e-9)
+
+
+def test_obstacle_arm_contact_flags_snapshot_and_ball_contact_is_legal() -> None:
+    cfg = load_config(HARD_6PIN)
+    env = SO101BowlingEnv(_with_dr(cfg, obstacle_prob=1.0, scene_presets=("triangle_3",)))
+    env.reset(seed=0)
+    ids, m = env.ids, env.model
+    ob = env._obstacle_obs
+    assert ob[3] == 1.0
+    np.testing.assert_allclose(m.body_pos[ids.obstacle_body_id, :2], ob[:2])
+    assert m.geom_size[ids.obstacle_geom_id, 0] == pytest.approx(ob[2])
+    assert m.geom_contype[ids.obstacle_geom_id] == 1
+
+    # Move the obstacle onto the ball: contact exists, but nothing in the snapshot is illegal.
+    ball = env.data.xpos[ids.ball_body_id].copy()
+    m.body_pos[ids.obstacle_body_id] = (ball[0] + 0.5 * env._ball_radius + ob[2], ball[1], 0.02)
+    mujoco.mj_forward(m, env.data)
+    geoms = {tuple(sorted(g)) for g in env.data.contact.geom[: env.data.ncon].tolist()}
+    assert tuple(sorted((ids.ball_geom_id, ids.obstacle_geom_id))) in geoms
+    snap = env._snapshot()
+    assert not (snap.arm_obstacle_contact or snap.arm_pin_contact or snap.other_arm_ball_contact)
+
+    # Move it onto the gripper: the snapshot reports an arm-obstacle contact.
+    m.body_pos[ids.obstacle_body_id] = env.data.site_xpos[ids.gripper_site_id]
+    mujoco.mj_forward(m, env.data)
+    assert env._snapshot().arm_obstacle_contact
+
+
+def test_table_tilt_gravity_and_nominal_restore_when_dr_disabled() -> None:
+    cfg = load_config(HARD_6PIN)
+    env = SO101BowlingEnv(cfg)
+    reference = SO101BowlingEnv(cfg, dr=False)
+    reference.reset(seed=0)
+    nominal = _model_fields(reference)
+    g0 = np.linalg.norm(nominal["gravity"])
+    gravities = []
+    for seed in range(5):
+        env.reset(seed=seed)
+        g = env.model.opt.gravity.copy()
+        gravities.append(g)
+        assert np.linalg.norm(g) == pytest.approx(g0)
+        tilt = np.degrees(np.arccos(-g[2] / g0))
+        assert 0.0 < tilt <= np.sqrt(2.0) * cfg.dr.table_tilt_deg + 1e-9
+    assert len({tuple(g) for g in gravities}) == 5
+    changed = _model_fields(env)
+    assert any(not np.array_equal(changed[k], nominal[k]) for k in nominal)
+
+    env.dr_enabled = False
+    env.reset(seed=0)
+    restored = _model_fields(env)
+    for key, value in nominal.items():
+        assert np.array_equal(restored[key], value), key
+    assert env.scorer.config.ball_radius == cfg.ball.radius
+    assert np.array_equal(env._dr_extra[:16], np.ones(16))
+
+
+def test_robot_physics_dr_scales_are_applied_and_recorded() -> None:
+    cfg = load_config(HARD_6PIN)
+    env = SO101BowlingEnv(cfg)
+    nom = _model_fields(SO101BowlingEnv(cfg, dr=False))
+    env.reset(seed=3)
+    ids, m, P = env.ids, env.model, env.n_pins
+    aids, dofs = ids.active_actuator_ids, ids.active_qvel_addrs
+    extra = env._dr_extra
+    np.testing.assert_allclose(m.dof_frictionloss[dofs], nom["dof_frictionloss"][dofs] * extra[0:4])
+    np.testing.assert_allclose(m.dof_armature[dofs], nom["dof_armature"][dofs] * extra[4:8])
+    np.testing.assert_allclose(m.actuator_forcerange[aids], nom["actuator_forcerange"][aids] * extra[8:12, None])
+    damp = env._dr_params[8 + P : 12 + P]
+    np.testing.assert_allclose(m.actuator_biasprm[aids, 2], nom["actuator_biasprm"][aids, 2] * damp * extra[12:16])
+    np.testing.assert_allclose(m.dof_damping[dofs], nom["dof_damping"][dofs] * damp)
+    for k, (lo, hi) in enumerate((cfg.dr.joint_frictionloss_scale, cfg.dr.joint_armature_scale,
+                                  cfg.dr.joint_forcerange_scale, cfg.dr.joint_kv_scale)):
+        assert np.all((extra[4 * k : 4 * k + 4] >= lo) & (extra[4 * k : 4 * k + 4] <= hi))
+    assert cfg.dr.servo_tau_range_s[0] <= extra[16] <= cfg.dr.servo_tau_range_s[1]
+    pin_geom = next(iter(ids.pin_geom_ids[0]))
+    assert m.geom_solref[pin_geom, 1] == pytest.approx(nom["geom_solref"][pin_geom, 1] * extra[17])
+    s = extra[20]
+    r = cfg.ball.radius * s
+    assert m.geom_size[ids.ball_geom_id, 0] == pytest.approx(r) and m.geom_rbound[ids.ball_geom_id] == pytest.approx(r)
+    assert env.data.xpos[ids.ball_body_id, 2] == pytest.approx(cfg.table.pad_thickness + r, abs=2e-3)
+    assert env.scorer.config.ball_radius == pytest.approx(r)
+    assert m.body_inertia[ids.ball_body_id, 0] == pytest.approx(2.0 / 3.0 * m.body_mass[ids.ball_body_id] * r * r)
+
+
+def _servo_env(**kw) -> SO101BowlingEnv:
+    cfg = load_config()
+    base = dict(action_delay_steps_range=(0, 0), joint_qpos_noise_std=0.0)
+    return SO101BowlingEnv(_with_dr(cfg, **{**base, **kw}), dr=True)
+
+
+def test_servo_tau_low_pass_lags_the_target() -> None:
+    tau = 0.03
+    env = _servo_env(servo_tau_range_s=(tau, tau))
+    env.reset(seed=0)
+    aids = env.ids.active_actuator_ids
+    alpha = 1.0 - np.exp(-env.cfg.robot.physics_dt / tau)
+    assert env._servo_alpha == pytest.approx(alpha) and env._dr_extra[16] == pytest.approx(tau)
+    start = env._cmd_target.copy()
+    env.step(np.array((1.0, 0.0, 0.0, 0.0), dtype=np.float32))
+    target = env._cmd_target
+    expected = target - (target - start) * (1.0 - alpha) ** env.substeps
+    np.testing.assert_allclose(env.data.ctrl[aids], expected, atol=1e-12)
+    assert abs(env.data.ctrl[aids][0] - target[0]) > 1e-3
+
+    twin = _servo_env()
+    twin.reset(seed=0)
+    twin.step(np.array((1.0, 0.0, 0.0, 0.0), dtype=np.float32))
+    assert np.array_equal(twin.data.ctrl[aids], twin._cmd_target)
+
+
+def test_backlash_deadband_and_relative_target_clamp() -> None:
+    b = 0.02
+    env = _servo_env(joint_backlash_rad=b)
+    env.reset(seed=0)
+    aids = env.ids.active_actuator_ids
+    home = env._cmd_target.copy()
+    # A small move inside the deadband leaves the applied target where it was.
+    env.step(np.array((0.1, 0.0, 0.0, 0.0), dtype=np.float32))
+    assert abs(env._cmd_target[0] - home[0]) < b
+    np.testing.assert_array_equal(env.data.ctrl[aids], home)
+    # A larger move drags the output to within b of the command.
+    for _ in range(3):
+        env.step(np.array((1.0, 0.0, 0.0, 0.0), dtype=np.float32))
+    assert env.data.ctrl[aids][0] == pytest.approx(env._cmd_target[0] - b)
+
+    cap = 0.05
+    env = _servo_env(max_relative_target_rad=cap, action_delay_steps_range=(0, 0))
+    env.reset(seed=0)
+    q = env.data.qpos[env.ids.active_qpos_addrs].copy()
+    env.step(np.array((1.0, -1.0, 1.0, -1.0), dtype=np.float32))
+    assert np.all(np.abs(env.data.ctrl[aids] - q) <= cap + 1e-12)
+    assert np.all(np.abs(env._cmd_target - q) > cap)
+
+
+def test_encoder_quantization_and_joint_bias() -> None:
+    env = _servo_env(encoder_quantize=True, joint_qpos_bias_std=0.02, joint_qpos_noise_std=0.002)
+    obs, _ = env.reset(seed=5)
+    step = 2.0 * np.pi / 4095.0
+    bias = env._qpos_bias
+    assert np.any(bias != 0.0) and np.array_equal(env._dr_extra[21:25], bias)
+    for _ in range(3):
+        q = env._prev_q_obs
+        np.testing.assert_allclose(q / step, np.round(q / step), atol=1e-9)
+        true_q = env.data.qpos[env.ids.active_qpos_addrs]
+        assert np.all(np.abs(q - (true_q + bias)) < step + 6 * 0.002)
+        env.step(np.array((0.3, 0.1, 0.0, 0.0), dtype=np.float32))
+    other = env.reset(seed=6)[0]
+    assert not np.array_equal(env._qpos_bias, bias)
+    assert other["actor"].shape == (37,)
+
+
+def test_perception_delay_dropout_and_noise_are_actor_only() -> None:
+    action = np.array((0.4, 0.3, -0.2, 0.0), dtype=np.float32)
+
+    def roll(**kw):
+        env = _servo_env(**kw)
+        env.reset(seed=2)
+        out = []
+        for _ in range(12):
+            obs = env.step(action)[0]
+            out.append((obs, env._last_snapshot.ball_pos.copy(), env._last_snapshot.pin_positions[:, :2].copy()))
+        return out
+
+    clean = roll()
+    delayed = roll(obs_ball_delay_steps_range=(2, 2))
+    for t in range(2, 12):
+        np.testing.assert_allclose(delayed[t][0]["actor"][15:18], clean[t - 2][1], atol=1e-6)
+    for (a, _, _), (b, _, _) in zip(clean, delayed):
+        assert np.array_equal(a["critic"][:-16], b["critic"][:-16])
+
+    dropped = roll(obs_dropout_prob=1.0)
+    # Dropout repeats the previous estimate for exactly one step, then refreshes.
+    for t in range(1, 12):
+        if t % 2 == 0:
+            assert np.array_equal(dropped[t][0]["actor"][15:18], dropped[t - 1][0]["actor"][15:18])
+        else:
+            np.testing.assert_allclose(dropped[t][0]["actor"][15:18], dropped[t][1], atol=1e-6)
+        np.testing.assert_allclose(dropped[t][0]["critic"][15:18], dropped[t][1], atol=1e-6)
+
+    noisy = roll(obs_ball_pos_noise_std=0.01, obs_pin_pos_noise_std=0.01)
+    for (obs, ball, pins) in noisy:
+        assert not np.allclose(obs["actor"][15:18], ball, atol=1e-6)
+        assert not np.allclose(obs["actor"][26:32], pins.ravel(), atol=1e-6)
+        np.testing.assert_allclose(obs["critic"][15:18], ball, atol=1e-6)
+
+
+def test_ball_init_velocity_and_edge_spawn_stay_legal() -> None:
+    cfg = load_config()
+    # Worst case: capped kick, extreme spawn, table tilt, and the lowest rolling friction.
+    env = SO101BowlingEnv(_with_dr(cfg, ball_init_vel_std=1.0, ball_spawn_edge_prob=1.0, table_tilt_deg=0.4,
+                                   pad_roll_friction_scale=(0.6, 0.6)), dr=True)
+    (px0, px1), (py0, py1) = cfg.table.pad_x_range, cfg.table.pad_y_range
+    zero = np.zeros(4, dtype=np.float32)
+    for seed in range(4):
+        env.reset(seed=seed)
+        dof = env.ids.ball_joint_qvel_addr
+        v = env.data.qvel[dof : dof + 2]
+        assert 0.0 < np.hypot(*v) <= 0.03 + 1e-12
+        xy = env.data.xpos[env.ids.ball_body_id, :2].copy()
+        r = cfg.ball.radius
+        assert px0 + r <= xy[0] <= px1 - r and py0 + r <= xy[1] <= py1 - r
+        assert abs(xy[1] - cfg.ball.spawn_pos[1]) >= 0.07
+        drift = 0.0
+        for _ in range(cfg.delivery.max_steps):
+            _, _, done, _, info = env.step(zero)
+            drift = max(drift, float(np.hypot(*(env.data.xpos[env.ids.ball_body_id, :2] - xy))))
+            if done:
+                break
+        assert info["end_reason"] == "delivery_timeout", (seed, info["end_reason"])
+        assert drift < 0.0075, (seed, drift)
+
+
+@pytest.mark.parametrize(
+    ("section", "name", "value"),
+    [
+        ("pin", "max_pins", 0),
+        ("pin", "max_pins", 7),
+        ("pin", "max_pins", True),
+        ("dr", "joint_frictionloss_scale", (0.0, 1.0)),
+        ("dr", "joint_kv_scale", (1.2, 0.8)),
+        ("dr", "servo_tau_range_s", (-0.01, 0.02)),
+        ("dr", "ball_radius_scale", (0.2, 1.0)),
+        ("dr", "table_tilt_deg", -1.0),
+        ("dr", "obstacle_prob", 1.5),
+        ("dr", "obs_dropout_prob", float("nan")),
+        ("dr", "obs_ball_delay_steps_range", (2, 1)),
+        ("dr", "encoder_quantize", 1),
+        ("dr", "scene_presets", ("bogus",)),
+        ("dr", "scene_presets", ("split_2",)),
+    ],
+)
+def test_env_rejects_invalid_scene_and_physics_config(section: str, name: str, value: object) -> None:
+    cfg = load_config()
+    bad = replace(cfg, **{section: replace(getattr(cfg, section), **{name: value})})
+    with pytest.raises(ValueError, match=name if name != "scene_presets" or value == ("bogus",) else "scene_presets"):
+        SO101BowlingEnv(bad)
+
+
+def test_obstacle_prob_requires_obstacle_enabled() -> None:
+    with pytest.raises(ValueError, match="obstacle_enabled"):
+        SO101BowlingEnv(_with_dr(load_config(), obstacle_prob=0.5))
+
+
+def test_hard_6pin_passes_gymnasium_checker_and_is_deterministic() -> None:
+    cfg = load_config(HARD_6PIN)
+    check_env(SO101BowlingEnv(cfg, seed=0), skip_render_check=True)
+    a, b = SO101BowlingEnv(cfg), SO101BowlingEnv(cfg)
+    action = np.array((0.2, 0.1, -0.1, 0.0), dtype=np.float32)
+    for seed in (0, 11):
+        oa, ob = a.reset(seed=seed)[0], b.reset(seed=seed)[0]
+        for _ in range(5):
+            assert all(np.array_equal(oa[k], ob[k]) for k in ("actor", "critic"))
+            oa, ob = a.step(action)[0], b.step(action)[0]

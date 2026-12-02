@@ -21,6 +21,17 @@ from so101_bowling.config import (
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _UPSTREAM_YELLOW_RGBA = "1 0.82 0.12 1"
 
+# Inactive pins and the unused obstacle wait here: far below and behind the desk, spaced apart.
+PARK_Z = -1.0
+OBSTACLE_PARK_XY = (-1.5, 1.5)
+OBSTACLE_HALF_HEIGHT = 0.02
+OBSTACLE_MAX_RADIUS = 0.03
+
+
+def pin_park_xy(idx: int) -> tuple[float, float]:
+    """Distinct off-table parking spot for pin slot ``idx``."""
+    return (-1.5, -1.5 + 0.4 * idx)
+
 
 @dataclass(frozen=True)
 class SceneEntityIds:
@@ -43,6 +54,8 @@ class SceneEntityIds:
     pin_joint_qpos_addrs: list[int]
     pad_pair_ids: list[int]
     desk_pair_ids: list[int]
+    obstacle_body_id: int | None = None
+    obstacle_geom_id: int | None = None
 
 
 def pin_radius_profile(z: np.ndarray, pin_cfg: PinConfig) -> np.ndarray:
@@ -268,8 +281,12 @@ def build_scene_xml(cfg: WorkspaceConfig) -> str:
     head_r = min(1.42 * neck_r, 0.72 * belly_r)
     pin_col = dict(rgba="0 0 0 0", group="3", contype="1", conaffinity="1", solref="0.004 0.45", friction="0.18 0.005 0.0001")
 
-    for idx, (px, py) in enumerate(cfg.pin.positions):
-        pb = ET.SubElement(worldbody, "body", name=f"pin_{idx}", pos=f"{px:.6g} {py:.6g} 0")
+    n_pins = int(cfg.pin.max_pins)
+    positions = list(cfg.pin.positions)[:n_pins]
+    slots = [(px, py, 0.0) for px, py in positions]
+    slots += [(*pin_park_xy(idx), PARK_Z) for idx in range(len(slots), n_pins)]
+    for idx, (px, py, pz) in enumerate(slots):
+        pb = ET.SubElement(worldbody, "body", name=f"pin_{idx}", pos=f"{px:.6g} {py:.6g} {pz:.6g}")
         ET.SubElement(pb, "freejoint", name=f"pin_joint_{idx}")
         ET.SubElement(pb, "inertial", pos=f"0 0 {com_z:.6g}", mass=f"{cfg.pin.mass:.6g}", diaginertia=f"{ixx:.8g} {iyy:.8g} {izz:.8g}")
         ET.SubElement(pb, "geom", name=f"pin_{idx}_vis_body", type="mesh", mesh="bowling_pin_body", material="pin_body_mat", contype="0", conaffinity="0", group="2")
@@ -282,6 +299,17 @@ def build_scene_xml(cfg: WorkspaceConfig) -> str:
         ):
             ET.SubElement(pb, "geom", name=f"pin_{idx}_col_{suffix}", type="cylinder", pos=zpos, size=sz, **pin_col)
         ET.SubElement(pb, "geom", name=f"pin_{idx}_col_head", type="capsule", fromto=f"0 0 0.145 0 0 {h - head_r:.6g}", size=f"{head_r:.6g}", **pin_col)
+
+    if cfg.dr.obstacle_enabled or n_pins > 3:
+        # Static (jointless) body: env moves it via model.body_pos and resizes it via model.geom_size.
+        ox, oy = OBSTACLE_PARK_XY
+        ob = ET.SubElement(worldbody, "body", name="lane_obstacle", pos=f"{ox:.6g} {oy:.6g} {PARK_Z:.6g}")
+        ET.SubElement(
+            ob, "geom", name="lane_obstacle_geom", type="cylinder",
+            size=f"{OBSTACLE_MAX_RADIUS:.6g} {OBSTACLE_HALF_HEIGHT:.6g}",
+            rgba="0.55 0.20 0.65 1", contype="1", conaffinity="1", condim="3",
+            solref="0.004 1", friction="0.3 0.005 0.0001",
+        )
 
     contact = _ensure(mj, "contact")
     pad_f, desk_f = _fmt(cfg.table.pad_friction), _fmt(cfg.table.desk_friction)
@@ -312,7 +340,12 @@ def get_scene_entity_ids(model: mujoco.MjModel) -> SceneEntityIds:
     active_joint_ids = [jnt(n) for n in ACTIVE_JOINTS]
     all_joint_ids = [jnt(n) for n in ALL_JOINTS]
     pin_body_ids, pin_geom_ids, pin_qpos_addrs, pin_qvel_addrs = [], [], [], []
-    for idx in range(3):
+    n_pins = 0
+    while body(f"pin_{n_pins}") >= 0:
+        n_pins += 1
+    if n_pins == 0:
+        raise ValueError("Scene has no pin bodies (expected pin_0 .. pin_{P-1})")
+    for idx in range(n_pins):
         bid = body(f"pin_{idx}")
         pin_body_ids.append(bid)
         pin_qpos_addrs.append(int(model.jnt_qposadr[jnt(f"pin_joint_{idx}")]))
@@ -329,6 +362,8 @@ def get_scene_entity_ids(model: mujoco.MjModel) -> SceneEntityIds:
     arm_geom_ids = {g for g in range(model.ngeom) if int(model.geom_bodyid[g]) in arm_bodies and int(model.geom_contype[g]) != 0}
     pusher_geom_ids = {g for g in range(model.ngeom) if int(model.geom_bodyid[g]) in pusher_bodies and int(model.geom_contype[g]) != 0}
     table_geom_ids = {geom(n) for n in ("mousepad", "pad_ramp", "desk_back", "desk_front", "desk_left", "desk_right")}
+    obstacle_body_id = body("lane_obstacle")
+    obstacle_geom_id = geom("lane_obstacle_geom")
 
     return SceneEntityIds(
         all_joint_ids=all_joint_ids,
@@ -350,4 +385,6 @@ def get_scene_entity_ids(model: mujoco.MjModel) -> SceneEntityIds:
         pin_joint_qpos_addrs=pin_qpos_addrs,
         pad_pair_ids=[pair(f"ball_{n}_pair") for n in ("mousepad", "pad_ramp")],
         desk_pair_ids=[pair(f"ball_{n}_pair") for n in ("desk_back", "desk_front", "desk_left", "desk_right")],
+        obstacle_body_id=obstacle_body_id if obstacle_body_id >= 0 else None,
+        obstacle_geom_id=obstacle_geom_id if obstacle_geom_id >= 0 else None,
     )

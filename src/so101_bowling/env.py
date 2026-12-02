@@ -1,9 +1,15 @@
-"""State-based MuJoCo Gymnasium environment for SO-101 3-pin tabletop bowling."""
+"""State-based MuJoCo Gymnasium environment for SO-101 tabletop bowling (1-6 pins).
+
+Two observation layouts exist, chosen from the config alone (never from the DR flag):
+
+* v3 (``max_pins == 3`` without pin mask or obstacle): the legacy fixed 37D actor / 69D critic layout.
+* v4 (anything else): variable pin count with an active-pin mask and a lane obstacle, sized from ``P``.
+"""
 
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, dataclass, fields, replace
 import math
 
 import gymnasium as gym
@@ -11,7 +17,13 @@ import mujoco
 import numpy as np
 from gymnasium import spaces
 
-from so101_bowling.assets import build_scene_xml, get_scene_entity_ids
+from so101_bowling.assets import (
+    OBSTACLE_HALF_HEIGHT,
+    PARK_Z,
+    build_scene_xml,
+    get_scene_entity_ids,
+    pin_park_xy,
+)
 from so101_bowling.config import (
     ACTIVE_JOINTS,
     ALL_JOINTS,
@@ -21,6 +33,7 @@ from so101_bowling.config import (
     intersect_joint_limits,
     load_calibration,
     load_config,
+    obs_layout_version,
 )
 from so101_bowling.scorer import (
     DeliveryPhase,
@@ -29,13 +42,52 @@ from so101_bowling.scorer import (
     SubstepSnapshot,
 )
 
+# Legacy (v3) layout constants. Variable-pin (v4) dims come from actor_obs_dim()/critic_obs_dim().
 OBS_LAYOUT_VERSION = 3
 ACTOR_OBS_DIM = 37  # only what a real robot can supply
 CRITIC_OBS_DIM = 69  # noiseless privileged state, including the sampled DR parameters
 
-# Shared by every substep without a pin-pin contact; read-only so it cannot be mutated.
-_EMPTY_PIN_PIN = np.zeros((3, 3), dtype=bool)
-_EMPTY_PIN_PIN.setflags(write=False)
+MAX_PINS = 6
+ENCODER_STEP_RAD = 2.0 * math.pi / 4095.0
+# Extra v4 critic DR parameters: frictionloss(4), armature(4), forcerange(4), kv(4), servo tau,
+# contact solref damping, table tilt roll/pitch (rad), ball radius scale, joint bias(4), ball obs delay.
+N_DR_EXTRA = 26
+_NOM_DR_EXTRA = np.array([1.0] * 16 + [0.0, 1.0, 0.0, 0.0, 1.0] + [0.0] * 5)
+
+# Rack geometry: nominal absolute pin xy, frontmost first. Capped at max_pins by taking a prefix.
+SCENE_PRESETS: dict[str, tuple[tuple[float, float], ...] | None] = {
+    "triangle_3": ((0.62, 0.0), (0.724, -0.06), (0.724, 0.06)),
+    "triangle_6": ((0.57, 0.0), (0.66, -0.05), (0.66, 0.05), (0.75, -0.10), (0.75, 0.0), (0.75, 0.10)),
+    "diamond_4": ((0.58, 0.0), (0.66, -0.06), (0.66, 0.06), (0.74, 0.0)),
+    "split_2": ((0.70, -0.12), (0.70, 0.12)),
+    "split_4": ((0.66, -0.15), (0.66, 0.15), (0.74, -0.12), (0.74, 0.12)),
+    "line_diagonal": ((0.56, -0.12), (0.62, -0.06), (0.68, 0.0), (0.74, 0.06)),
+    "sparse_random": None,  # SPARSE_RANDOM_PINS pins sampled uniformly with rejection
+    "single_spare": ((0.66, 0.10),),
+    "wide_rack": ((0.60, -0.20), (0.60, 0.0), (0.60, 0.20), (0.72, -0.10), (0.72, 0.10)),
+    "tight_cluster": (
+        (0.60, 0.0), (0.672, -0.042), (0.672, 0.042), (0.744, -0.084), (0.744, 0.0), (0.744, 0.084),
+    ),
+}
+SPARSE_RANDOM_PINS = 4
+_SPARSE_Y_MAX = 0.22
+_OBSTACLE_R_RANGE = (0.015, 0.03)
+_OBSTACLE_X_RANGE = (0.46, 0.57)
+_OBSTACLE_ABS_Y_RANGE = (0.07, 0.16)
+_BALL_INIT_SPEED_MAX = 0.03  # m/s; rolling drift before first touch stays a few mm (< 0.015 m foul)
+_EDGE_DX = (0.035, 0.05)
+_EDGE_DY = (0.08, 0.11)
+
+
+def actor_obs_dim(n_pins: int, version: int) -> int:
+    """Actor observation size for a layout version and pin-slot count."""
+    return ACTOR_OBS_DIM if version == 3 else 35 + 3 * n_pins
+
+
+def critic_obs_dim(n_pins: int, version: int) -> int:
+    """Critic observation size for a layout version and pin-slot count."""
+    # 21 robot/ball + 7P pins + 6 rack/obstacle + (6 + 2P) scorer + (13 + P) core DR + extra DR
+    return CRITIC_OBS_DIM if version == 3 else 46 + 10 * n_pins + N_DR_EXTRA
 
 
 def _is_finite_real(v: object) -> bool:
@@ -44,6 +96,57 @@ def _is_finite_real(v: object) -> bool:
         and not isinstance(v, (bool, np.bool_))
         and math.isfinite(float(v))
     )
+
+
+def _is_int(v: object) -> bool:
+    return isinstance(v, (int, np.integer)) and not isinstance(v, (bool, np.bool_))
+
+
+def _check_pair(name: str, pair: object, *, min_lo: float = 0.0, strict: bool = True) -> None:
+    ok = (
+        isinstance(pair, tuple)
+        and len(pair) == 2
+        and all(_is_finite_real(v) for v in pair)
+        and (float(pair[0]) > min_lo if strict else float(pair[0]) >= min_lo)
+        and float(pair[0]) <= float(pair[1])
+    )
+    if not ok:
+        op = ">" if strict else ">="
+        raise ValueError(f"{name} must be two finite numbers with lo {op} {min_lo} and lo <= hi, got {pair!r}")
+
+
+def _check_scalar(name: str, v: object, *, lo: float = 0.0, hi: float = math.inf) -> None:
+    if not (_is_finite_real(v) and lo <= float(v) <= hi):
+        raise ValueError(f"{name} must be a finite number in [{lo}, {hi}], got {v!r}")
+
+
+def _check_int_range(name: str, pair: object) -> None:
+    if not (
+        isinstance(pair, tuple)
+        and len(pair) == 2
+        and all(_is_int(v) for v in pair)
+        and 0 <= pair[0] <= pair[1]
+    ):
+        raise ValueError(f"{name} must be ints with 0 <= lo <= hi, got {pair!r}")
+
+
+def _min_pair_dist(xy: np.ndarray) -> float:
+    if len(xy) < 2:
+        return math.inf
+    diffs = xy[:, None, :] - xy[None, :, :]
+    dists = np.hypot(diffs[..., 0], diffs[..., 1]) + np.eye(len(xy)) * 1e9
+    return float(dists.min())
+
+
+@dataclass
+class _SceneLayout:
+    """Per-episode scene placement, sampled before mj_setConst and applied after mj_resetData."""
+
+    ball_xy: np.ndarray  # (2,) absolute spawn xy
+    pin_xy: np.ndarray  # (P, 2) absolute xy of active pins (parked slots ignored)
+    active: np.ndarray  # (P,) bool
+    obstacle: np.ndarray  # (4,) [x, y, radius, active_flag]
+    preset: str | None = None
 
 
 class SO101BowlingEnv(gym.Env):
@@ -70,30 +173,13 @@ class SO101BowlingEnv(gym.Env):
         if not (_is_finite_real(alpha) and 0.0 < float(alpha) <= 1.0):
             raise ValueError(f"action_ema_alpha must be a finite number in (0, 1], got {alpha!r}")
         self.action_ema_alpha = float(alpha)
-        delay = self.cfg.dr.action_delay_steps_range
-        if not (
-            isinstance(delay, tuple)
-            and len(delay) == 2
-            and all(isinstance(v, int) and not isinstance(v, bool) for v in delay)
-            and 0 <= delay[0] <= delay[1]
-        ):
-            raise ValueError(f"action_delay_steps_range must be ints with 0 <= lo <= hi, got {delay!r}")
-        for name in ("joint_kp_scale", "joint_damping_scale"):
-            pair = getattr(self.cfg.dr, name)
-            if not (
-                isinstance(pair, tuple)
-                and len(pair) == 2
-                and all(_is_finite_real(v) for v in pair)
-                and 0.0 < float(pair[0]) <= float(pair[1])
-            ):
-                raise ValueError(f"{name} must be two finite numbers with 0 < lo <= hi, got {pair!r}")
-        std = self.cfg.dr.joint_qpos_noise_std
-        if not (_is_finite_real(std) and float(std) >= 0.0):
-            raise ValueError(f"joint_qpos_noise_std must be a finite number >= 0, got {std!r}")
+        self._validate_config()
 
         self.model = mujoco.MjModel.from_xml_string(build_scene_xml(self.cfg))
         self.data = mujoco.MjData(self.model)
         self.ids = ids = get_scene_entity_ids(self.model)
+        self.n_pins = n_pins = len(ids.pin_body_ids)
+        self._v4 = self.obs_layout_version == 4
 
         limits = intersect_joint_limits(self.cal)
         self.q_min, self.q_max = np.asarray([limits[name] for name in ACTIVE_JOINTS]).T
@@ -111,7 +197,11 @@ class SO101BowlingEnv(gym.Env):
         self._arm_set = frozenset(ids.arm_geom_ids)
         self._table_set = frozenset(ids.table_geom_ids)
         self._pin_geom_map = {g: pin for pin, geoms in enumerate(ids.pin_geom_ids) for g in geoms}
+        self._pin_geom_arrays = [np.array(sorted(g), dtype=np.intp) for g in ids.pin_geom_ids]
         self._pin_qvel_addrs = tuple(int(a) for a in ids.pin_joint_qvel_addrs)
+        self._obstacle_geom = -1 if ids.obstacle_geom_id is None else int(ids.obstacle_geom_id)
+        self._empty_pin_pin = np.zeros((n_pins, n_pins), dtype=bool)
+        self._empty_pin_pin.setflags(write=False)
         self._ft = np.zeros(6)
 
         geom_id = lambda n: mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, n)
@@ -119,17 +209,56 @@ class SO101BowlingEnv(gym.Env):
         self._desk_geoms = np.array(
             [geom_id(f"desk_{side}") for side in ("back", "front", "left", "right")], dtype=np.intp
         )
-        self._nom_body_mass = self.model.body_mass.copy()
-        self._nom_body_inertia = self.model.body_inertia.copy()
-        self._nom_pair_friction = self.model.pair_friction.copy()
-        self._nom_geom_friction = self.model.geom_friction.copy()
-        self._nom_actuator_gainprm = self.model.actuator_gainprm.copy()
-        self._nom_actuator_biasprm = self.model.actuator_biasprm.copy()
-        self._nom_dof_damping = self.model.dof_damping.copy()
-        # ball mass, 3 pin masses, 3 friction scales, 4 kp scales, 4 damping scales, action delay
+        self._contact_dr_geoms = np.array(
+            sorted({ids.ball_geom_id} | set(self._pin_geom_map)), dtype=np.intp
+        )
+        m = self.model
+        self._nom_body_mass = m.body_mass.copy()
+        self._nom_body_inertia = m.body_inertia.copy()
+        self._nom_pair_friction = m.pair_friction.copy()
+        self._nom_geom_friction = m.geom_friction.copy()
+        self._nom_actuator_gainprm = m.actuator_gainprm.copy()
+        self._nom_actuator_biasprm = m.actuator_biasprm.copy()
+        self._nom_dof_damping = m.dof_damping.copy()
+        self._nom_dof_frictionloss = m.dof_frictionloss.copy()
+        self._nom_dof_armature = m.dof_armature.copy()
+        self._nom_actuator_forcerange = m.actuator_forcerange.copy()
+        self._nom_gravity = m.opt.gravity.copy()
+        self._nom_geom_size = m.geom_size.copy()
+        self._nom_geom_rbound = m.geom_rbound.copy()
+        self._nom_geom_aabb = m.geom_aabb.copy()
+        self._nom_geom_solref = m.geom_solref.copy()
+        self._nom_geom_contype = m.geom_contype.copy()
+        self._nom_geom_conaffinity = m.geom_conaffinity.copy()
+        self._nom_body_pos = m.body_pos.copy()
+
+        # Core DR params: ball mass, P pin masses, 3 friction scales, 4 kp, 4 damping, action delay.
+        self._i_fric = 1 + n_pins
+        self._i_kp = 4 + n_pins
+        self._i_damp = 8 + n_pins
+        self._i_delay = 12 + n_pins
         self._nom_dr_params = np.concatenate(
             (self._nom_body_mass[[ids.ball_body_id, *ids.pin_body_ids]], np.ones(11), np.zeros(1))
         )
+        self._dr_params = self._nom_dr_params.copy()
+        self._dr_extra = _NOM_DR_EXTRA.copy()
+
+        n_cfg = len(self.cfg.pin.positions)
+        self._nominal_active = np.arange(n_pins) < n_cfg
+        self._qpos0_ball_xy = m.qpos0[ids.ball_joint_qpos_addr : ids.ball_joint_qpos_addr + 2].copy()
+        self._qpos0_pin_xy = np.array([m.qpos0[a : a + 2] for a in ids.pin_joint_qpos_addrs])
+        self._ball_radius = float(self.cfg.ball.radius)
+        self._min_pin_sep = (
+            2.0 * self.cfg.pin.belly_radius
+            + 2.0 * 0.068 * np.sin(np.radians(self.cfg.dr.pin_init_tilt_deg))
+            + 0.003
+        )
+        self._rack_x_bounds = (
+            float(self.cfg.delivery.foul_line_x) + 0.10,
+            float(self.cfg.table.desk_x_range[1]) - 0.05,
+        )
+        self._rack_y_max = float(min(-self.cfg.table.desk_y_range[0], self.cfg.table.desk_y_range[1])) - 0.05
+        self._validate_presets()
 
         self.substeps = round(1.0 / (self.cfg.robot.control_hz * self.cfg.robot.physics_dt))
         self._control_dt = self.substeps * self.cfg.robot.physics_dt
@@ -150,12 +279,126 @@ class SO101BowlingEnv(gym.Env):
                 min_wobble_substeps=max(2, round(self.cfg.delivery.wobble_duration_s / self.cfg.robot.physics_dt)),
             )
         self.scorer = DeliveryScorer(replace(scorer_cfg, sim_dt=self.cfg.robot.physics_dt))
+        self._nom_scorer_ball_radius = float(self.scorer.config.ball_radius)
+
+        # Per-episode state that reset() overwrites; nominal values keep a fresh env self-consistent.
+        self._pin_active = self._nominal_active.copy()
+        self._scene_preset: str | None = None
+        self._obstacle_obs = np.zeros(4)
+        self._servo_alpha = 0.0
+        self._qpos_bias = np.zeros(len(ACTIVE_JOINTS))
+        self._ball_obs_delay = 0
 
         self.action_space = spaces.Box(-1.0, 1.0, shape=(len(ACTIVE_JOINTS),), dtype=np.float32)
+        self.actor_obs_dim = actor_obs_dim(n_pins, self.obs_layout_version)
+        self.critic_obs_dim = critic_obs_dim(n_pins, self.obs_layout_version)
         self.observation_space = spaces.Dict({
-            "actor": spaces.Box(-np.inf, np.inf, shape=(ACTOR_OBS_DIM,), dtype=np.float32),
-            "critic": spaces.Box(-np.inf, np.inf, shape=(CRITIC_OBS_DIM,), dtype=np.float32),
+            "actor": spaces.Box(-np.inf, np.inf, shape=(self.actor_obs_dim,), dtype=np.float32),
+            "critic": spaces.Box(-np.inf, np.inf, shape=(self.critic_obs_dim,), dtype=np.float32),
         })
+
+    @property
+    def obs_layout_version(self) -> int:
+        return obs_layout_version(self.cfg)
+
+    # ------------------------------------------------------------------ validation
+
+    def _validate_config(self) -> None:
+        dr, pin = self.cfg.dr, self.cfg.pin
+        _check_int_range("action_delay_steps_range", dr.action_delay_steps_range)
+        for name in ("joint_kp_scale", "joint_damping_scale"):
+            _check_pair(name, getattr(dr, name))
+        std = dr.joint_qpos_noise_std
+        if not (_is_finite_real(std) and float(std) >= 0.0):
+            raise ValueError(f"joint_qpos_noise_std must be a finite number >= 0, got {std!r}")
+
+        max_pins = pin.max_pins
+        if not (_is_int(max_pins) and 1 <= max_pins <= MAX_PINS):
+            raise ValueError(f"max_pins must be an int in [1, {MAX_PINS}], got {max_pins!r}")
+        positions = pin.positions
+        if not (
+            isinstance(positions, tuple)
+            and 1 <= len(positions) <= max_pins
+            and all(
+                isinstance(p, tuple) and len(p) == 2 and all(_is_finite_real(v) for v in p) for p in positions
+            )
+        ):
+            raise ValueError(
+                f"pin positions must be 1..max_pins ({max_pins}) finite (x, y) pairs, got {positions!r}"
+            )
+        for name in ("use_pin_mask", "obstacle_enabled", "encoder_quantize"):
+            if not isinstance(getattr(dr, name), bool):
+                raise ValueError(f"{name} must be a bool, got {getattr(dr, name)!r}")
+        version = obs_layout_version(self.cfg)
+        if version == 3 and len(positions) != 3:
+            raise ValueError("pin positions must list exactly 3 pins in the v3 layout; set use_pin_mask for fewer")
+
+        for name in (
+            "joint_frictionloss_scale",
+            "joint_armature_scale",
+            "joint_forcerange_scale",
+            "joint_kv_scale",
+            "contact_solref_damping_scale",
+            "ball_radius_scale",
+        ):
+            _check_pair(name, getattr(dr, name))
+        lo, hi = dr.ball_radius_scale
+        if not (0.5 <= lo and hi <= 1.5):
+            raise ValueError(f"ball_radius_scale must lie within [0.5, 1.5], got {dr.ball_radius_scale!r}")
+        _check_pair("servo_tau_range_s", dr.servo_tau_range_s, strict=False)
+        _check_int_range("obs_ball_delay_steps_range", dr.obs_ball_delay_steps_range)
+        for name in (
+            "max_relative_target_rad",
+            "joint_qpos_bias_std",
+            "joint_backlash_rad",
+            "ball_init_vel_std",
+            "obs_ball_pos_noise_std",
+            "obs_pin_pos_noise_std",
+        ):
+            _check_scalar(name, getattr(dr, name))
+        _check_scalar("table_tilt_deg", dr.table_tilt_deg, hi=5.0)
+        for name in ("ball_spawn_edge_prob", "obstacle_prob", "obs_dropout_prob"):
+            _check_scalar(name, getattr(dr, name), hi=1.0)
+        if dr.obstacle_prob > 0.0 and not dr.obstacle_enabled:
+            raise ValueError("obstacle_prob > 0 requires obstacle_enabled: true")
+
+        presets = dr.scene_presets
+        if not (isinstance(presets, tuple) and all(isinstance(p, str) for p in presets)):
+            raise ValueError(f"scene_presets must be a tuple of preset names, got {presets!r}")
+        unknown = sorted(set(presets) - set(SCENE_PRESETS))
+        if unknown:
+            raise ValueError(f"Unknown scene_presets: {', '.join(unknown)} (known: {', '.join(SCENE_PRESETS)})")
+        if version == 3:
+            short = [p for p in presets if self._preset_count(p, max_pins) < max_pins]
+            if short:
+                raise ValueError(
+                    f"scene_presets {short} deactivate pins, which the v3 layout cannot express; "
+                    "set use_pin_mask: true"
+                )
+
+    @staticmethod
+    def _preset_count(name: str, max_pins: int) -> int:
+        geom = SCENE_PRESETS[name]
+        n = SPARSE_RANDOM_PINS if geom is None else len(geom)
+        return min(n, max_pins)
+
+    def _validate_presets(self) -> None:
+        """Every preset's unshifted, unjittered layout must fit the desk and keep pins apart."""
+        (x_lo, x_hi), y_hi = self._rack_x_bounds, self._rack_y_max
+        for name in self.cfg.dr.scene_presets:
+            geom = SCENE_PRESETS[name]
+            if geom is None:
+                continue
+            xy = np.asarray(geom[: self.n_pins], dtype=float)
+            fits = (xy[:, 0] >= x_lo - 1e-9).all() and (xy[:, 0] <= x_hi + 1e-9).all()
+            fits = fits and (np.abs(xy[:, 1]) <= y_hi + 1e-9).all()
+            if not fits or _min_pair_dist(xy) < self._min_pin_sep:
+                raise ValueError(
+                    f"scene preset {name!r} does not fit this desk/pin geometry "
+                    f"(x in [{x_lo:.3f}, {x_hi:.3f}], |y| <= {y_hi:.3f}, min_sep {self._min_pin_sep:.4f})"
+                )
+
+    # ------------------------------------------------------------------ reset
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         super().reset(seed=self._initial_seed if seed is None else seed)
@@ -163,55 +406,89 @@ class SO101BowlingEnv(gym.Env):
         self._restore_nominal_model()
         if self.dr_enabled:
             self._randomize_model()
+            layout = self._sample_layout()
+        else:
+            layout = self._nominal_layout()
+        self._apply_layout_to_model(layout)
         # mj_setConst overwrites data.qpos, so it must run before the state is initialized.
         mujoco.mj_setConst(self.model, self.data)
         mujoco.mj_resetData(self.model, self.data)
         self.data.qpos[self._all_qpos_addrs] = self._home
         self._hold(self._active_home)
-        if self.dr_enabled:
-            self._randomize_positions()
+        self._apply_layout_to_state(layout)
         mujoco.mj_forward(self.model, self.data)
         mujoco.mj_step(self.model, self.data, nstep=20)
         if self.dr_enabled:
             self._tilt_pins()
+        self._park_inactive_pins()
+        if self.dr_enabled and self.cfg.dr.ball_init_vel_std > 0.0:
+            self._kick_ball()
         self.data.time = 0.0
         mujoco.mj_forward(self.model, self.data)
 
         self._last_snapshot = snap = self._snapshot()
         self.scorer.reset(
-            snap.ball_pos, snap.pin_positions, snap.pin_up_vectors, paddle_init_pos=snap.paddle_pos
+            snap.ball_pos,
+            snap.pin_positions,
+            snap.pin_up_vectors,
+            paddle_init_pos=snap.paddle_pos,
+            pin_active_mask=self._pin_active if self._v4 else None,
         )
+        self._head_idx = self.scorer.head_pin_index
         self._step_count = 0
         self._cmd_target = self._active_home.copy()
         self._smooth_action = np.zeros(len(ACTIVE_JOINTS), dtype=np.float64)
         self._prev_delta = np.zeros(len(ACTIVE_JOINTS), dtype=np.float64)
         lo, hi = self.cfg.dr.action_delay_steps_range
         self._action_delay = int(self.np_random.integers(lo, hi + 1)) if self.dr_enabled else 0
-        self._dr_params[15] = float(self._action_delay)
+        self._dr_params[self._i_delay] = float(self._action_delay)
         self._target_queue = deque(self._cmd_target.copy() for _ in range(self._action_delay))
+        self._sample_episode_sensing()
+        self._backlash_out = self._cmd_target.copy()
+        self._lag_ctrl = self._cmd_target.copy()
         self._needs_reset = False
         q_actor = self._read_actor_qpos()
         self._prev_q_obs = q_actor.copy()
         qd_actor = np.zeros(len(ACTIVE_JOINTS), dtype=np.float64)
-        self._init_ball_xy = snap.ball_pos[:2].copy()
-        self._prev_ball_pos = snap.ball_pos.copy()
+        self._ball_hist: deque[np.ndarray] = deque(maxlen=self._ball_obs_delay + 1)
+        self._dropped_last = False
+        self._perceive(snap, fresh=True)
+        self._init_ball_xy = self._perc_ball[:2].copy()
+        self._prev_ball_pos = self._perc_ball.copy()
         self._last_ball_vel_actor = np.zeros(3, dtype=np.float64)
         return self._observation(q_actor, qd_actor), {}
 
     def _restore_nominal_model(self) -> None:
-        self.model.body_mass[:] = self._nom_body_mass
-        self.model.body_inertia[:] = self._nom_body_inertia
-        self.model.pair_friction[:] = self._nom_pair_friction
-        self.model.geom_friction[:] = self._nom_geom_friction
-        self.model.actuator_gainprm[:] = self._nom_actuator_gainprm
-        self.model.actuator_biasprm[:] = self._nom_actuator_biasprm
-        self.model.dof_damping[:] = self._nom_dof_damping
+        m = self.model
+        m.body_mass[:] = self._nom_body_mass
+        m.body_inertia[:] = self._nom_body_inertia
+        m.pair_friction[:] = self._nom_pair_friction
+        m.geom_friction[:] = self._nom_geom_friction
+        m.actuator_gainprm[:] = self._nom_actuator_gainprm
+        m.actuator_biasprm[:] = self._nom_actuator_biasprm
+        m.dof_damping[:] = self._nom_dof_damping
+        m.dof_frictionloss[:] = self._nom_dof_frictionloss
+        m.dof_armature[:] = self._nom_dof_armature
+        m.actuator_forcerange[:] = self._nom_actuator_forcerange
+        m.opt.gravity[:] = self._nom_gravity
+        m.geom_size[:] = self._nom_geom_size
+        m.geom_rbound[:] = self._nom_geom_rbound
+        m.geom_aabb[:] = self._nom_geom_aabb
+        m.geom_solref[:] = self._nom_geom_solref
+        m.geom_contype[:] = self._nom_geom_contype
+        m.geom_conaffinity[:] = self._nom_geom_conaffinity
+        m.body_pos[:] = self._nom_body_pos
         self._dr_params = self._nom_dr_params.copy()
+        self._dr_extra = _NOM_DR_EXTRA.copy()
+        self._ball_radius = float(self.cfg.ball.radius)
+        self.scorer.config.ball_radius = self._nom_scorer_ball_radius
+        self._servo_alpha = 0.0
 
     def _randomize_model(self) -> None:
-        """Sample ball/pin masses (inertia scaled to match), contact friction, and servo gains."""
+        """Sample masses, friction, servo dynamics, contact softness, table tilt, and ball size."""
         model, dr, ids, rng = self.model, self.cfg.dr, self.ids, self.np_random
-        mass_ranges = [dr.ball_mass_range] + [dr.pin_mass_range] * len(ids.pin_body_ids)
+        P = self.n_pins
+        mass_ranges = [dr.ball_mass_range] + [dr.pin_mass_range] * P
         for i, (bid, mass_range) in enumerate(zip((ids.ball_body_id, *ids.pin_body_ids), mass_ranges)):
             mass = self._dr_params[i] = float(rng.uniform(*mass_range))
             model.body_mass[bid] = mass
@@ -220,7 +497,7 @@ class SO101BowlingEnv(gym.Env):
         slide_s = float(rng.uniform(*dr.slide_friction_scale))
         pad_roll_s = float(rng.uniform(*dr.pad_roll_friction_scale))
         desk_roll_s = float(rng.uniform(*dr.desk_roll_friction_scale))
-        self._dr_params[4:7] = slide_s, pad_roll_s, desk_roll_s
+        self._dr_params[self._i_fric : self._i_fric + 3] = slide_s, pad_roll_s, desk_roll_s
         for pair_ids, roll_s in ((ids.pad_pair_ids, pad_roll_s), (ids.desk_pair_ids, desk_roll_s)):
             model.pair_friction[pair_ids, 0:2] *= slide_s
             model.pair_friction[pair_ids, 3:5] *= roll_s
@@ -230,47 +507,253 @@ class SO101BowlingEnv(gym.Env):
         model.geom_friction[self._desk_geoms, 2] *= desk_roll_s
 
         for i, (aid, dof) in enumerate(zip(ids.active_actuator_ids, ids.active_qvel_addrs)):
-            kp_s = self._dr_params[7 + i] = float(rng.uniform(*dr.joint_kp_scale))
-            damp_s = self._dr_params[11 + i] = float(rng.uniform(*dr.joint_damping_scale))
+            kp_s = self._dr_params[self._i_kp + i] = float(rng.uniform(*dr.joint_kp_scale))
+            damp_s = self._dr_params[self._i_damp + i] = float(rng.uniform(*dr.joint_damping_scale))
             model.actuator_gainprm[aid, 0] *= kp_s
             # Position bias must mirror the gain, or the servo settles away from its target.
             model.actuator_biasprm[aid, 1] *= kp_s
             model.actuator_biasprm[aid, 2] *= damp_s
             model.dof_damping[dof] *= damp_s
 
-    def _randomize_positions(self) -> None:
-        """Jitter the ball spawn, shift the whole pin rack, and jitter each pin."""
-        qpos, dr, ids, rng = self.data.qpos, self.cfg.dr, self.ids, self.np_random
-        ball = ids.ball_joint_qpos_addr
-        qpos[ball] += rng.uniform(-dr.ball_spawn_dx, dr.ball_spawn_dx)
-        qpos[ball + 1] += rng.uniform(-dr.ball_spawn_dy, dr.ball_spawn_dy)
-        shift = (
-            rng.uniform(-dr.rack_shift_x, dr.rack_shift_x),
-            rng.uniform(-dr.rack_shift_y, dr.rack_shift_y),
+        # Everything below draws only when its knob is non-default, so default episodes keep the
+        # legacy random stream bit-for-bit.
+        aids, dofs = ids.active_actuator_ids, ids.active_qvel_addrs
+        extra = self._dr_extra
+
+        def joint_scales(k: int, pair: tuple[float, float]) -> np.ndarray | None:
+            if tuple(pair) == (1.0, 1.0):
+                return None
+            scales = extra[4 * k : 4 * k + 4] = rng.uniform(pair[0], pair[1], size=len(aids))
+            return scales
+
+        if (s := joint_scales(0, dr.joint_frictionloss_scale)) is not None:
+            model.dof_frictionloss[dofs] *= s
+        if (s := joint_scales(1, dr.joint_armature_scale)) is not None:
+            model.dof_armature[dofs] *= s
+        if (s := joint_scales(2, dr.joint_forcerange_scale)) is not None:
+            model.actuator_forcerange[aids] *= s[:, None]
+        if (s := joint_scales(3, dr.joint_kv_scale)) is not None:
+            # Velocity gain on top of joint_damping_scale (both multiply biasprm[2]).
+            model.actuator_biasprm[aids, 2] *= s
+
+        tau_lo, tau_hi = dr.servo_tau_range_s
+        if tau_hi > 0.0:
+            tau = float(rng.uniform(tau_lo, tau_hi))
+            extra[16] = tau
+            self._servo_alpha = 1.0 - math.exp(-self.cfg.robot.physics_dt / tau) if tau > 0.0 else 0.0
+
+        if tuple(dr.contact_solref_damping_scale) != (1.0, 1.0):
+            s = float(rng.uniform(*dr.contact_solref_damping_scale))
+            model.geom_solref[self._contact_dr_geoms, 1] *= s
+            extra[17] = s
+
+        if dr.table_tilt_deg > 0.0:
+            t = math.radians(dr.table_tilt_deg)
+            roll, pitch = (float(v) for v in rng.uniform(-t, t, size=2))
+            g = float(np.linalg.norm(self._nom_gravity))
+            model.opt.gravity[:] = g * np.array(
+                (-math.sin(pitch), math.cos(pitch) * math.sin(roll), -math.cos(pitch) * math.cos(roll))
+            )
+            extra[18:20] = roll, pitch
+
+        if tuple(dr.ball_radius_scale) != (1.0, 1.0):
+            s = float(rng.uniform(*dr.ball_radius_scale))
+            r = self._ball_radius = float(self.cfg.ball.radius) * s
+            g, b = ids.ball_geom_id, ids.ball_body_id
+            model.geom_size[g, 0] = r
+            model.geom_rbound[g] = r
+            model.geom_aabb[g, 3:6] = r
+            model.body_inertia[b] = (2.0 / 3.0) * model.body_mass[b] * r * r
+            self.scorer.config.ball_radius = self._nom_scorer_ball_radius * s
+            extra[20] = s
+
+    # ------------------------------------------------------------------ scene layout
+
+    def _nominal_layout(self) -> _SceneLayout:
+        return _SceneLayout(
+            ball_xy=self._qpos0_ball_xy.copy(),
+            pin_xy=self._qpos0_pin_xy.copy(),
+            active=self._nominal_active.copy(),
+            obstacle=np.zeros(4),
         )
-        addrs = ids.pin_joint_qpos_addrs
-        base_xy = np.array([qpos[a : a + 2] for a in addrs])
-        min_sep = (
-            2.0 * self.cfg.pin.belly_radius
-            + 2.0 * 0.068 * np.sin(np.radians(dr.pin_init_tilt_deg))
-            + 0.003
-        )
-        jitters = np.zeros_like(base_xy)
-        for _ in range(64):
-            cand = rng.uniform(-dr.pin_pos_jitter, dr.pin_pos_jitter, size=base_xy.shape)
-            pos = base_xy + cand
-            diffs = pos[:, None, :] - pos[None, :, :]
-            dists = np.hypot(diffs[:, :, 0], diffs[:, :, 1]) + np.eye(len(addrs))
-            if np.all(dists >= min_sep):
-                jitters = cand
+
+    def _sample_ball_xy(self) -> np.ndarray:
+        dr, rng = self.cfg.dr, self.np_random
+        dx = rng.uniform(-dr.ball_spawn_dx, dr.ball_spawn_dx)
+        dy = rng.uniform(-dr.ball_spawn_dy, dr.ball_spawn_dy)
+        if dr.ball_spawn_edge_prob > 0.0 and rng.random() < dr.ball_spawn_edge_prob:
+            sx, sy = (1.0 if v else -1.0 for v in rng.random(2) < 0.5)
+            dx = sx * rng.uniform(*_EDGE_DX)
+            dy = sy * rng.uniform(*_EDGE_DY)
+        ball_xy = self._qpos0_ball_xy + np.array((dx, dy))
+        if dr.ball_spawn_edge_prob > 0.0:
+            (px0, px1), (py0, py1) = self.cfg.table.pad_x_range, self.cfg.table.pad_y_range
+            margin = self._ball_radius + 0.005
+            ball_xy = np.clip(ball_xy, (px0 + margin, py0 + margin), (px1 - margin, py1 - margin))
+        return ball_xy
+
+    def _sample_layout(self) -> _SceneLayout:
+        dr, rng, P = self.cfg.dr, self.np_random, self.n_pins
+        ball_xy = self._sample_ball_xy()
+        if not self._v4 and not dr.scene_presets:
+            # Legacy v3 path: identical draws and arithmetic to the original environment.
+            shift = (
+                rng.uniform(-dr.rack_shift_x, dr.rack_shift_x),
+                rng.uniform(-dr.rack_shift_y, dr.rack_shift_y),
+            )
+            base_xy = self._qpos0_pin_xy
+            jitters = np.zeros_like(base_xy)
+            for _ in range(64):
+                cand = rng.uniform(-dr.pin_pos_jitter, dr.pin_pos_jitter, size=base_xy.shape)
+                pos = base_xy + cand
+                diffs = pos[:, None, :] - pos[None, :, :]
+                dists = np.hypot(diffs[:, :, 0], diffs[:, :, 1]) + np.eye(P)
+                if np.all(dists >= self._min_pin_sep):
+                    jitters = cand
+                    break
+            pin_xy = base_xy + (shift + jitters)
+            layout = _SceneLayout(ball_xy, pin_xy, np.ones(P, dtype=bool), np.zeros(4))
+        else:
+            layout = self._sample_scene(ball_xy)
+        if dr.obstacle_enabled and self.ids.obstacle_body_id is not None and dr.obstacle_prob > 0.0:
+            if rng.random() < dr.obstacle_prob:
+                layout.obstacle = self._sample_obstacle(layout)
+        return layout
+
+    def _sample_scene(self, ball_xy: np.ndarray) -> _SceneLayout:
+        """Pick a rack (preset, random subset, or configured), shift it to fit, and jitter each pin."""
+        dr, rng, P = self.cfg.dr, self.np_random, self.n_pins
+        preset: str | None = None
+        jitter_rack = True
+        if dr.scene_presets:
+            preset = dr.scene_presets[int(rng.integers(len(dr.scene_presets)))]
+            geom = SCENE_PRESETS[preset]
+            if geom is None:
+                base = self._sample_sparse(min(SPARSE_RANDOM_PINS, P))
+                jitter_rack = False
+            else:
+                base = np.asarray(geom[:P], dtype=float)
+        else:
+            cfg_xy = self._qpos0_pin_xy[self._nominal_active]
+            if dr.use_pin_mask:
+                n = int(rng.integers(1, len(cfg_xy) + 1))
+                keep = np.sort(rng.choice(len(cfg_xy), size=n, replace=False))
+                base = cfg_xy[keep]
+            else:
+                base = cfg_xy
+        n = len(base)
+        pos = base.copy()
+        if jitter_rack:
+            (x_lo, x_hi), y_hi = self._rack_x_bounds, self._rack_y_max
+            shift = np.array((
+                rng.uniform(-dr.rack_shift_x, dr.rack_shift_x),
+                rng.uniform(-dr.rack_shift_y, dr.rack_shift_y),
+            ))
+            # Clamp the whole-rack shift (never single pins) so spacing is preserved.
+            s_lo = np.array((x_lo - base[:, 0].min(), -y_hi - base[:, 1].min()))
+            s_hi = np.array((x_hi - base[:, 0].max(), y_hi - base[:, 1].max()))
+            shift = np.clip(shift, np.minimum(s_lo, 0.0), np.maximum(s_hi, 0.0))
+            pos = base + shift
+            for _ in range(64):
+                cand = pos + rng.uniform(-dr.pin_pos_jitter, dr.pin_pos_jitter, size=pos.shape)
+                cand[:, 0] = np.clip(cand[:, 0], min(x_lo, pos[:, 0].min()), max(x_hi, pos[:, 0].max()))
+                cand[:, 1] = np.clip(cand[:, 1], min(-y_hi, pos[:, 1].min()), max(y_hi, pos[:, 1].max()))
+                if _min_pair_dist(cand) >= self._min_pin_sep:
+                    pos = cand
+                    break
+        pin_xy = self._qpos0_pin_xy.copy()
+        pin_xy[:n] = pos
+        active = np.arange(P) < n
+        return _SceneLayout(ball_xy, pin_xy, active, np.zeros(4), preset)
+
+    def _sample_sparse(self, n: int) -> np.ndarray:
+        rng = self.np_random
+        (x_lo, x_hi) = self._rack_x_bounds
+        y_hi = min(_SPARSE_Y_MAX, self._rack_y_max)
+        pts: list[np.ndarray] = []
+        for _ in range(n):
+            for _ in range(200):
+                cand = np.array((rng.uniform(x_lo, x_hi), rng.uniform(-y_hi, y_hi)))
+                if all(np.hypot(*(cand - p)) >= self._min_pin_sep for p in pts):
+                    pts.append(cand)
+                    break
+            else:
                 break
-        for addr, jit in zip(addrs, jitters):
-            qpos[addr : addr + 2] += shift + jit
+        if len(pts) < n:  # practically unreachable; fall back to a known-good rack
+            return np.asarray(SCENE_PRESETS["triangle_6"][:n], dtype=float)
+        pts.sort(key=lambda p: float(p[0]))
+        return np.asarray(pts)
+
+    def _sample_obstacle(self, layout: _SceneLayout) -> np.ndarray:
+        """Low cylinder beside the lane, clear of the straight ball path and every active pin."""
+        rng = self.np_random
+        pins = layout.pin_xy[layout.active]
+        a = layout.ball_xy
+        b = pins.mean(axis=0)
+        ab = b - a
+        denom = float(ab @ ab) or 1.0
+        for _ in range(32):
+            r = float(rng.uniform(*_OBSTACLE_R_RANGE))
+            x = float(rng.uniform(*_OBSTACLE_X_RANGE))
+            y = float(rng.uniform(*_OBSTACLE_ABS_Y_RANGE)) * (1.0 if rng.random() < 0.5 else -1.0)
+            c = np.array((x, y))
+            t = float(np.clip((c - a) @ ab / denom, 0.0, 1.0))
+            path_gap = float(np.hypot(*(c - (a + t * ab))))
+            pin_gap = float(np.min(np.hypot(*(pins - c).T)))
+            if path_gap >= self._ball_radius + r + 0.005 and pin_gap >= self.cfg.pin.belly_radius + r + 0.02:
+                return np.array((x, y, r, 1.0))
+        return np.zeros(4)
+
+    def _apply_layout_to_model(self, layout: _SceneLayout) -> None:
+        model = self.model
+        self._pin_active = layout.active.copy()
+        self._scene_preset = layout.preset
+        for slot in np.flatnonzero(~layout.active):
+            geoms = self._pin_geom_arrays[slot]
+            model.geom_contype[geoms] = 0
+            model.geom_conaffinity[geoms] = 0
+        self._obstacle_obs = layout.obstacle.copy()
+        if self.ids.obstacle_body_id is None:
+            return
+        bid, gid = self.ids.obstacle_body_id, self.ids.obstacle_geom_id
+        if layout.obstacle[3] > 0.0:
+            x, y, r, _ = layout.obstacle
+            model.body_pos[bid] = (x, y, OBSTACLE_HALF_HEIGHT)
+            model.geom_size[gid, 0] = r
+            model.geom_rbound[gid] = math.hypot(r, OBSTACLE_HALF_HEIGHT)
+            model.geom_aabb[gid, 3:6] = (r, r, OBSTACLE_HALF_HEIGHT)
+        else:
+            model.geom_contype[gid] = 0
+            model.geom_conaffinity[gid] = 0
+
+    def _apply_layout_to_state(self, layout: _SceneLayout) -> None:
+        qpos, ids = self.data.qpos, self.ids
+        ball = ids.ball_joint_qpos_addr
+        qpos[ball : ball + 2] = layout.ball_xy
+        if self._ball_radius != float(self.cfg.ball.radius):
+            qpos[ball + 2] = float(self.cfg.table.pad_thickness) + self._ball_radius
+        for slot, addr in enumerate(ids.pin_joint_qpos_addrs):
+            if layout.active[slot]:
+                qpos[addr : addr + 2] = layout.pin_xy[slot]
+        self._park_inactive_pins()
+
+    def _park_inactive_pins(self) -> None:
+        """Hold inactive pin slots motionless far below the desk with gravity cancelled."""
+        data, ids, model = self.data, self.ids, self.model
+        for slot in np.flatnonzero(~self._pin_active):
+            addr, dof, bid = ids.pin_joint_qpos_addrs[slot], ids.pin_joint_qvel_addrs[slot], ids.pin_body_ids[slot]
+            data.qpos[addr : addr + 3] = (*pin_park_xy(int(slot)), PARK_Z)
+            data.qpos[addr + 3 : addr + 7] = (1.0, 0.0, 0.0, 0.0)
+            data.qvel[dof : dof + 6] = 0.0
+            data.xfrc_applied[bid, :3] = -model.body_mass[bid] * model.opt.gravity
+            data.xfrc_applied[bid, 3:] = 0.0
 
     def _tilt_pins(self) -> None:
-        """Give each settled pin a slight random lean, lifted so its foot clears the desk."""
+        """Give each settled active pin a slight random lean, lifted so its foot clears the desk."""
         data, ids, rng = self.data, self.ids, self.np_random
-        for addr, dof in zip(ids.pin_joint_qpos_addrs, ids.pin_joint_qvel_addrs):
+        for slot, (addr, dof) in enumerate(zip(ids.pin_joint_qpos_addrs, ids.pin_joint_qvel_addrs)):
+            if not self._pin_active[slot]:
+                continue
             tilt = float(np.radians(rng.uniform(0.0, self.cfg.dr.pin_init_tilt_deg)))
             az = float(rng.uniform(0.0, 2.0 * np.pi))
             s = np.sin(0.5 * tilt)
@@ -278,9 +761,54 @@ class SO101BowlingEnv(gym.Env):
             data.qpos[addr + 2] += self.cfg.pin.foot_radius * np.sin(tilt)
             data.qvel[dof : dof + 6] = 0.0
 
+    def _kick_ball(self) -> None:
+        """Small rolling initial ball velocity, capped so pre-touch drift stays a few millimetres."""
+        ids, data = self.ids, self.data
+        v = self.np_random.normal(0.0, self.cfg.dr.ball_init_vel_std, size=2)
+        speed = float(np.hypot(*v))
+        if speed > _BALL_INIT_SPEED_MAX:
+            v *= _BALL_INIT_SPEED_MAX / speed
+        r = self._ball_radius
+        dof = ids.ball_joint_qvel_addr
+        omega_world = np.array((v[1] / r, -v[0] / r, 0.0))
+        rot = data.xmat[ids.ball_body_id].reshape(3, 3)
+        data.qvel[dof : dof + 2] = v
+        data.qvel[dof + 3 : dof + 6] = rot.T @ omega_world
+
+    def _sample_episode_sensing(self) -> None:
+        """Per-episode joint reading bias and perceived-ball delay (drawn only when enabled)."""
+        dr, rng = self.cfg.dr, self.np_random
+        self._qpos_bias = np.zeros(len(ACTIVE_JOINTS))
+        self._ball_obs_delay = 0
+        if not self.dr_enabled:
+            return
+        if dr.joint_qpos_bias_std > 0.0:
+            self._qpos_bias = rng.normal(0.0, dr.joint_qpos_bias_std, size=len(ACTIVE_JOINTS))
+            self._dr_extra[21:25] = self._qpos_bias
+        lo, hi = dr.obs_ball_delay_steps_range
+        if hi > 0:
+            self._ball_obs_delay = int(rng.integers(lo, hi + 1))
+            self._dr_extra[25] = float(self._ball_obs_delay)
+
+    # ------------------------------------------------------------------ stepping
+
     def _hold(self, target: np.ndarray) -> None:
         self.data.ctrl[self.ids.active_actuator_ids] = target
         self.data.ctrl[self.ids.held_actuator_ids] = self._held_home
+
+    def _servo_target(self, target: np.ndarray) -> np.ndarray:
+        """Apply the relative-goal clamp and gear backlash (both disabled by default)."""
+        dr = self.cfg.dr
+        if dr.max_relative_target_rad > 0.0:
+            q = self.data.qpos[self.ids.active_qpos_addrs]
+            m = dr.max_relative_target_rad
+            target = q + np.clip(target - q, -m, m)
+        if dr.joint_backlash_rad > 0.0:
+            b = dr.joint_backlash_rad
+            gap = target - self._backlash_out
+            self._backlash_out = np.where(np.abs(gap) > b, target - b * np.sign(gap), self._backlash_out)
+            target = self._backlash_out.copy()
+        return target
 
     def step(self, action):
         if self._needs_reset:
@@ -299,9 +827,16 @@ class SO101BowlingEnv(gym.Env):
 
         self._target_queue.append(next_target.copy())
         ctrl_target = self._target_queue.popleft()
-        self._hold(ctrl_target)
+        if self.dr_enabled and (self.cfg.dr.max_relative_target_rad > 0.0 or self.cfg.dr.joint_backlash_rad > 0.0):
+            ctrl_target = self._servo_target(ctrl_target)
+        lag = self._servo_alpha if self.dr_enabled else 0.0
+        if lag <= 0.0:
+            self._hold(ctrl_target)
 
         for _ in range(self.substeps):
+            if lag > 0.0:
+                self._lag_ctrl += lag * (ctrl_target - self._lag_ctrl)
+                self._hold(self._lag_ctrl)
             snap = self._advance()
             if self.scorer.phase == DeliveryPhase.INVALID:
                 break
@@ -337,6 +872,7 @@ class SO101BowlingEnv(gym.Env):
                 legal_strike=outcome.legal_strike,
                 legal_delivery=outcome.legal_delivery,
                 touched_ball=outcome.touched_ball,
+                active_pins=self.scorer.n_active,
             )
 
         mujoco.mj_forward(self.model, self.data)
@@ -345,7 +881,8 @@ class SO101BowlingEnv(gym.Env):
         q_actor = self._read_actor_qpos()
         qd_actor = (q_actor - self._prev_q_obs) / self._control_dt
         self._prev_q_obs = q_actor.copy()
-        ball_pos = self._last_snapshot.ball_pos
+        self._perceive(self._last_snapshot)
+        ball_pos = self._perc_ball
         self._last_ball_vel_actor = (ball_pos - self._prev_ball_pos) / self._control_dt
         self._prev_ball_pos = ball_pos.copy()
         return self._observation(q_actor, qd_actor), float(reward), done, False, info
@@ -364,10 +901,11 @@ class SO101BowlingEnv(gym.Env):
             x_axes * self._arm_aabb_c + np.abs(x_axes) * self._arm_aabb_h, axis=1
         )
 
-        pusher_ball = other_ball = arm_pin = table_slam = False
-        ball_pin = [False, False, False]
-        pin_pin = _EMPTY_PIN_PIN
+        pusher_ball = other_ball = arm_pin = arm_obstacle = table_slam = False
+        ball_pin = [False] * self.n_pins
+        pin_pin = self._empty_pin_pin
         ball = ids.ball_geom_id
+        obstacle = self._obstacle_geom
         pusher_set, arm_set, table_set = self._pusher_set, self._arm_set, self._table_set
         pin_map = self._pin_geom_map
         ncon = int(data.ncon)
@@ -385,12 +923,14 @@ class SO101BowlingEnv(gym.Env):
                 arm_other = g2 if g1 in arm_set else g1
                 if arm_other in pin_map:
                     arm_pin = True
+                elif arm_other == obstacle:
+                    arm_obstacle = True
                 if not table_slam and arm_other in table_set:
                     mujoco.mj_contactForce(self.model, data, ci, self._ft)
                     table_slam = bool(self._ft[0] > 8.0)
             if g1 in pin_map and g2 in pin_map:
-                if pin_pin is _EMPTY_PIN_PIN:
-                    pin_pin = np.zeros((3, 3), dtype=bool)
+                if pin_pin is self._empty_pin_pin:
+                    pin_pin = np.zeros((self.n_pins, self.n_pins), dtype=bool)
                 i, j = pin_map[g1], pin_map[g2]
                 pin_pin[i, j] = pin_pin[j, i] = True
 
@@ -424,33 +964,73 @@ class SO101BowlingEnv(gym.Env):
             ball_pin_contacts=tuple(ball_pin),
             pin_pin_contacts=pin_pin,
             paddle_ball_surface_dist=surface_dist,
+            arm_obstacle_contact=arm_obstacle,
         )
 
+    # ------------------------------------------------------------------ sensing
+
     def _read_actor_qpos(self) -> np.ndarray:
-        """Active joint positions as the actor senses them (noisy under DR)."""
+        """Active joint positions as the actor senses them (biased, noisy and quantized under DR)."""
         q = self.data.qpos[self.ids.active_qpos_addrs].copy()
-        std = self.cfg.dr.joint_qpos_noise_std
-        if self.dr_enabled and std > 0:
-            q += self.np_random.normal(0.0, std, size=q.shape)
+        if not self.dr_enabled:
+            return q
+        dr = self.cfg.dr
+        if dr.joint_qpos_bias_std > 0:
+            q += self._qpos_bias
+        if dr.joint_qpos_noise_std > 0:
+            q += self.np_random.normal(0.0, dr.joint_qpos_noise_std, size=q.shape)
+        if dr.encoder_quantize:
+            q = np.round(q / ENCODER_STEP_RAD) * ENCODER_STEP_RAD
         return q
+
+    def _perceive(self, snap: SubstepSnapshot, fresh: bool = False) -> None:
+        """Update the actor's perceived ball and pin positions: delay, dropout, then noise."""
+        self._ball_hist.append(snap.ball_pos.copy())
+        dr = self.cfg.dr
+        if not self.dr_enabled:
+            self._perc_ball = snap.ball_pos.copy()
+            self._perc_pins_xy = snap.pin_positions[:, :2].copy()
+            return
+        rng = self.np_random
+        if (
+            not fresh
+            and dr.obs_dropout_prob > 0.0
+            and not self._dropped_last
+            and rng.random() < dr.obs_dropout_prob
+        ):
+            # Occluded frame: the tracker repeats its previous estimate for one step.
+            self._dropped_last = True
+            return
+        self._dropped_last = False
+        ball = self._ball_hist[0].copy()
+        pins_xy = snap.pin_positions[:, :2].copy()
+        if dr.obs_ball_pos_noise_std > 0.0:
+            ball += rng.normal(0.0, dr.obs_ball_pos_noise_std, size=3)
+        if dr.obs_pin_pos_noise_std > 0.0:
+            pins_xy += rng.normal(0.0, dr.obs_pin_pos_noise_std, size=pins_xy.shape)
+        self._perc_ball = ball
+        self._perc_pins_xy = pins_xy
 
     def _observation(self, q_actor: np.ndarray, qd_actor: np.ndarray) -> dict[str, np.ndarray]:
         snap, ids = self._last_snapshot, self.ids
         prev_delta = self._prev_delta / self.max_action_rad
-        rack_to_ball = snap.pin_positions[:, :2].mean(axis=0) - snap.ball_pos[:2]
         remaining = max(0.0, 1.0 - self._step_count * self._control_dt / self.delivery_timeout_s)
+        ball, pins_xy = self._perc_ball, self._perc_pins_xy
+        if self._v4:
+            return self._observation_v4(q_actor, qd_actor, prev_delta, remaining)
+        rack_to_ball = snap.pin_positions[:, :2].mean(axis=0) - snap.ball_pos[:2]
         actor = np.concatenate((
             q_actor,
             qd_actor,
             prev_delta,
             snap.paddle_pos,
-            snap.ball_pos,
+            ball,
             self._last_ball_vel_actor,
-            snap.ball_pos[:2] - self._init_ball_xy,
-            snap.ball_pos - snap.paddle_pos,
-            snap.pin_positions[:, :2].ravel(),
-            snap.pin_positions[0, :2] - snap.ball_pos[:2],
-            rack_to_ball,
+            ball[:2] - self._init_ball_xy,
+            ball - snap.paddle_pos,
+            pins_xy.ravel(),
+            pins_xy[0] - ball[:2],
+            pins_xy.mean(axis=0) - ball[:2],
             (remaining,),
         )).astype(np.float32)
         critic = np.concatenate((
@@ -465,5 +1045,46 @@ class SO101BowlingEnv(gym.Env):
             rack_to_ball,
             self.scorer.critic_state(remaining),
             self._dr_params,
+        )).astype(np.float32)
+        return {"actor": actor, "critic": critic}
+
+    def _observation_v4(
+        self, q_actor: np.ndarray, qd_actor: np.ndarray, prev_delta: np.ndarray, remaining: float
+    ) -> dict[str, np.ndarray]:
+        snap, ids = self._last_snapshot, self.ids
+        active = self._pin_active
+        mask = active.astype(np.float64)
+        ball, pins_xy = self._perc_ball, self._perc_pins_xy
+        actor = np.concatenate((
+            q_actor,
+            qd_actor,
+            prev_delta,
+            snap.paddle_pos,
+            ball,
+            self._last_ball_vel_actor,
+            ball[:2] - self._init_ball_xy,
+            ball - snap.paddle_pos,
+            np.where(active[:, None], pins_xy, 0.0).ravel(),
+            mask,
+            pins_xy[self._head_idx] - ball[:2],
+            pins_xy[active].mean(axis=0) - ball[:2],
+            self._obstacle_obs,
+            (remaining,),
+        )).astype(np.float32)
+        critic = np.concatenate((
+            self.data.qpos[ids.active_qpos_addrs],
+            self.data.qvel[ids.active_qvel_addrs],
+            prev_delta,
+            snap.paddle_pos,
+            snap.ball_pos,
+            snap.ball_vel,
+            np.where(active[:, None], snap.pin_positions, 0.0).ravel(),
+            np.where(active[:, None], snap.pin_up_vectors, 0.0).ravel(),
+            mask,
+            snap.pin_positions[active, :2].mean(axis=0) - snap.ball_pos[:2],
+            self._obstacle_obs,
+            self.scorer.critic_state(remaining),
+            self._dr_params,
+            self._dr_extra,
         )).astype(np.float32)
         return {"actor": actor, "critic": critic}

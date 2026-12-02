@@ -80,6 +80,8 @@ class PinConfig:
     body_rgba: tuple[float, float, float, float] = (0.96, 0.94, 0.88, 1.0)
     stripe_rgba: tuple[float, float, float, float] = (0.82, 0.12, 0.12, 1.0)
     mesh_dir: str = "assets/bowling"
+    # Number of pin bodies built into the scene (1-6). Slots beyond the active pins are parked off-table.
+    max_pins: int = 3
 
 
 @dataclass(frozen=True)
@@ -173,6 +175,38 @@ class DRConfig:
     joint_damping_scale: tuple[float, float] = (0.7, 1.4)
     joint_qpos_noise_std: float = 0.005
 
+    # --- SO-101 servo / drivetrain physics (all defaults are no-ops) ---
+    joint_frictionloss_scale: tuple[float, float] = (1.0, 1.0)
+    joint_armature_scale: tuple[float, float] = (1.0, 1.0)
+    joint_forcerange_scale: tuple[float, float] = (1.0, 1.0)
+    # Extra scale on the actuator velocity gain (biasprm[2]), on top of joint_damping_scale.
+    joint_kv_scale: tuple[float, float] = (1.0, 1.0)
+    # First-order lag time constant of the servo target, sampled per episode (0 disables).
+    servo_tau_range_s: tuple[float, float] = (0.0, 0.0)
+    # Per-step goal clamp relative to the present position, like lerobot max_relative_target (0 disables).
+    max_relative_target_rad: float = 0.0
+    joint_qpos_bias_std: float = 0.0
+    joint_backlash_rad: float = 0.0
+    # Quantize actor joint readings to 2*pi/4095 rad encoder steps.
+    encoder_quantize: bool = False
+    contact_solref_damping_scale: tuple[float, float] = (1.0, 1.0)
+
+    # --- Scene variety and edge cases (all defaults are no-ops) ---
+    use_pin_mask: bool = False
+    table_tilt_deg: float = 0.0
+    ball_radius_scale: tuple[float, float] = (1.0, 1.0)
+    ball_init_vel_std: float = 0.0
+    ball_spawn_edge_prob: float = 0.0
+    scene_presets: tuple[str, ...] = ()
+    obstacle_enabled: bool = False
+    obstacle_prob: float = 0.0
+
+    # --- Actor-only perception noise (the critic stays noiseless) ---
+    obs_ball_pos_noise_std: float = 0.0
+    obs_pin_pos_noise_std: float = 0.0
+    obs_dropout_prob: float = 0.0
+    obs_ball_delay_steps_range: tuple[int, int] = (0, 0)
+
 
 @dataclass(frozen=True)
 class WorkspaceConfig:
@@ -184,6 +218,13 @@ class WorkspaceConfig:
     delivery: DeliveryConfig = field(default_factory=DeliveryConfig)
     reward: RewardConfig = field(default_factory=RewardConfig)
     dr: DRConfig = field(default_factory=DRConfig)
+
+
+def obs_layout_version(cfg: WorkspaceConfig) -> int:
+    """3 for the legacy fixed 3-pin layout; 4 for the masked variable-pin + obstacle layout."""
+    if cfg.pin.max_pins == 3 and not cfg.dr.obstacle_enabled and not cfg.dr.use_pin_mask:
+        return 3
+    return 4
 
 
 @dataclass(frozen=True)

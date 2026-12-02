@@ -1,4 +1,4 @@
-"""Physics-substep delivery validation and three-pin scoring."""
+"""Physics-substep delivery validation and variable (1-6) pin scoring."""
 
 from dataclasses import dataclass
 from enum import IntEnum
@@ -74,9 +74,10 @@ class SubstepSnapshot:
     other_arm_ball_contact: bool
     arm_pin_contact: bool
     table_slam: bool
-    ball_pin_contacts: tuple[bool, bool, bool]
+    ball_pin_contacts: tuple[bool, ...]
     pin_pin_contacts: np.ndarray
     paddle_ball_surface_dist: float
+    arm_obstacle_contact: bool = False
 
 
 @dataclass
@@ -112,11 +113,36 @@ class DeliveryScorer:
         self._ep_shaping_reward = self._ep_contact_reward = self._ep_cost_reward = 0.0
 
     def reset(
-        self, ball_init_pos, pin_init_positions, pin_init_up_vectors, paddle_init_pos=None
+        self,
+        ball_init_pos,
+        pin_init_positions,
+        pin_init_up_vectors,
+        paddle_init_pos=None,
+        pin_active_mask: np.ndarray | None = None,
     ) -> None:
+        """Start a delivery. Inactive pins (``pin_active_mask == False``) are ignored everywhere."""
+        pins = np.asarray(pin_init_positions, dtype=float)
+        n_pins = len(pins)
+        if pin_active_mask is None:
+            active = np.ones(n_pins, dtype=bool)
+        else:
+            active = np.array(pin_active_mask, dtype=bool, copy=True).reshape(-1)
+            if active.shape != (n_pins,):
+                raise ValueError(f"pin_active_mask must have shape ({n_pins},), got {active.shape}")
+        self.n_pins = n_pins
+        self.pin_active = active
+        self.n_active = int(np.count_nonzero(active))
         self.ball_init_pos = np.array(ball_init_pos, dtype=float, copy=True)
-        self.head_pin_xy = np.array(pin_init_positions[0][:2], dtype=float, copy=True)
-        aim = np.mean(pin_init_positions, axis=0)[:2] - self.ball_init_pos[:2]
+        if self.n_active:
+            active_idx = np.flatnonzero(active)
+            # The head pin is the frontmost active pin (first one on ties).
+            self.head_pin_index = int(active_idx[np.argmin(pins[active_idx, 0])])
+            centroid = pins[active, :2].mean(axis=0)
+        else:
+            self.head_pin_index = 0
+            centroid = pins[:, :2].mean(axis=0)
+        self.head_pin_xy = pins[self.head_pin_index, :2].copy()
+        aim = centroid - self.ball_init_pos[:2]
         norm = np.linalg.norm(aim)
         self.u_aim = aim / norm if norm else np.array([1.0, 0.0])
         self.p_stage = self.ball_init_pos.copy()
@@ -126,10 +152,10 @@ class DeliveryScorer:
         self.pin_init_up_vectors = up / np.linalg.norm(up, axis=1, keepdims=True)
         self.phase = DeliveryPhase.APPROACH
         self.invalid_reason: str | None = None
-        self.pin_impacted = np.zeros(3, dtype=bool)
-        self.pin_wobbled = np.zeros(3, dtype=bool)
-        self.pin_peak_tilt_deg = np.zeros(3)
-        self._wobble_counts = np.zeros(3, dtype=int)
+        self.pin_impacted = np.zeros(n_pins, dtype=bool)
+        self.pin_wobbled = np.zeros(n_pins, dtype=bool)
+        self.pin_peak_tilt_deg = np.zeros(n_pins)
+        self._wobble_counts = np.zeros(n_pins, dtype=int)
         self.contact_start_ball_xy = np.zeros(2)
         self.max_contact_fwd_disp = 0.0
         self.v_out = np.zeros(2)
@@ -173,28 +199,26 @@ class DeliveryScorer:
         up = np.asarray(up_vectors, dtype=np.float64)
         dots = np.einsum("ij,ij->i", up, self.pin_init_up_vectors)
         norms = np.sqrt(np.einsum("ij,ij->i", up, up))
-        cosines = np.divide(dots, norms, out=np.ones(3), where=norms > 0.0)
+        cosines = np.divide(dots, norms, out=np.ones(len(dots)), where=norms > 0.0)
         return np.degrees(np.arccos(np.clip(cosines, -1.0, 1.0)))
 
     def _track_impacts(self, snap: SubstepSnapshot) -> None:
         if any(snap.ball_pin_contacts):
-            self.pin_impacted |= np.asarray(snap.ball_pin_contacts, dtype=bool)
+            self.pin_impacted |= np.asarray(snap.ball_pin_contacts, dtype=bool) & self.pin_active
         if not self.pin_impacted.any():
             return
         c = np.asarray(snap.pin_pin_contacts, dtype=bool)
-        if c.shape == (3, 3):
-            p0, p1, p2 = bool(self.pin_impacted[0]), bool(self.pin_impacted[1]), bool(self.pin_impacted[2])
-            c01 = bool(c[0, 1] or c[1, 0])
-            c02 = bool(c[0, 2] or c[2, 0])
-            c12 = bool(c[1, 2] or c[2, 1])
-            for _ in range(2):
-                if c01:
-                    p0 = p1 = p0 or p1
-                if c02:
-                    p0 = p2 = p0 or p2
-                if c12:
-                    p1 = p2 = p1 or p2
-            self.pin_impacted[:] = (p0, p1, p2)
+        if c.shape == (self.n_pins, self.n_pins) and c.any():
+            # Impact credit spreads transitively through touching active pins (fixed point).
+            active = self.pin_active
+            touching = (c | c.T) & active[:, None] & active[None, :]
+            impacted = self.pin_impacted.copy()
+            while True:
+                spread = impacted | touching[:, impacted].any(axis=1)
+                if np.array_equal(spread, impacted):
+                    break
+                impacted = spread
+            self.pin_impacted = impacted
 
         tilts = self._tilts_deg(snap.pin_up_vectors)
         self.pin_peak_tilt_deg = np.maximum(
@@ -212,6 +236,7 @@ class DeliveryScorer:
         self._latest_ball_x = ball_x
         for illegal, reason in (
             (snap.arm_pin_contact, "arm_pin_contact"),
+            (snap.arm_obstacle_contact, "arm_obstacle_contact"),
             (snap.table_slam, "table_slam"),
             (snap.max_arm_x > cfg.foul_line_x, "foul_line_crossing"),
             (snap.other_arm_ball_contact, "non_pusher_ball_contact"),
@@ -253,7 +278,10 @@ class DeliveryScorer:
             ball_done = float(snap.ball_pos[2]) < cfg.off_table_z_m or vx * vx + vy * vy < quiet_vel_sq
             pins_done = all(
                 z < cfg.off_table_z_m or speed < cfg.quiet_vel_mps
-                for z, speed in zip(snap.pin_positions[:, 2].tolist(), snap.pin_speeds.tolist())
+                for z, speed, on in zip(
+                    snap.pin_positions[:, 2].tolist(), snap.pin_speeds.tolist(), self.pin_active.tolist()
+                )
+                if on
             )
             self._quiet_steps = self._quiet_steps + 1 if (ball_done and pins_done) else 0
 
@@ -353,7 +381,8 @@ class DeliveryScorer:
             partial_pin_reward = float(
                 np.sum(np.where(self.pin_impacted & ~full_mask, cfg.w_partial_tilt * (bins / 9.0), 0.0))
             )
-            pin_reward = cfg.r_pin_credit * credited + (cfg.r_strike_bonus if credited == 3 else 0.0) + partial_pin_reward
+            strike = self.n_active > 0 and credited == self.n_active
+            pin_reward = cfg.r_pin_credit * credited + (cfg.r_strike_bonus if strike else 0.0) + partial_pin_reward
         elif self.phase == DeliveryPhase.INVALID:
             penalty = cfg.r_soft_fault_penalty if reason in SOFT_FAULT_REASONS else cfg.r_illegal_penalty
         else:
@@ -367,7 +396,7 @@ class DeliveryScorer:
             full_knock_pins=full,
             off_table_pins=off_table,
             wobble_only_pins=wobble,
-            legal_strike=legal and credited == 3,
+            legal_strike=legal and self.n_active > 0 and credited == self.n_active,
             launch_speed=speed,
             launch_angle_err_rad=angle,
             contact_forward_disp_m=self.max_contact_fwd_disp,
@@ -386,9 +415,11 @@ class DeliveryScorer:
         )
 
     def critic_state(self, remaining_time_frac: float) -> np.ndarray:
-        state = np.zeros(12, dtype=np.float32)
+        """Phase one-hot(4), remaining time, push displacement, then per-pin peak tilt and impact: (6 + 2P,)."""
+        n = self.n_pins
+        state = np.zeros(6 + 2 * n, dtype=np.float32)
         state[self.phase] = 1.0
         state[4:6] = remaining_time_frac, self.max_contact_fwd_disp
-        state[6:9] = np.radians(self.pin_peak_tilt_deg)
-        state[9:12] = self.pin_impacted
+        state[6 : 6 + n] = np.radians(self.pin_peak_tilt_deg)
+        state[6 + n : 6 + 2 * n] = self.pin_impacted
         return state
