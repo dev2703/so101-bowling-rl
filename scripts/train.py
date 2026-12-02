@@ -58,8 +58,11 @@ def _make_env(dr: bool, workspace_config: str = "") -> SO101BowlingEnv:
 
 def _make_vector_env(cfg: PPOConfig, num_envs: int) -> gym.vector.VectorEnv:
     env_fns = [partial(_make_env, dr=cfg.dr, workspace_config=cfg.workspace_config) for _ in range(num_envs)]
-    vector_cls = gym.vector.AsyncVectorEnv if num_envs > 1 else gym.vector.SyncVectorEnv
-    return vector_cls(env_fns, autoreset_mode=gym.vector.AutoresetMode.SAME_STEP)
+    if num_envs > 1:
+        return gym.vector.AsyncVectorEnv(
+            env_fns, context="spawn", autoreset_mode=gym.vector.AutoresetMode.SAME_STEP
+        )
+    return gym.vector.SyncVectorEnv(env_fns, autoreset_mode=gym.vector.AutoresetMode.SAME_STEP)
 
 
 def _evaluate_greedy(
@@ -118,7 +121,7 @@ def train(cfg: PPOConfig) -> Path:
         best_path = out_path.parent / f"{out_path.stem}_best{suffix}"
 
         global_step = 0
-        # (strike rate, mean credited pins, deterministic return), compared lexicographically.
+        # Variable-pin v4 ranks by (mean pins, strike rate, return); fixed-pin v3 ranks by (strike rate, mean pins, return).
         best_score = (-float("inf"),) * 3
         if cfg.resume:
             global_step, best_score = load_resume_checkpoint(
@@ -267,7 +270,7 @@ def train(cfg: PPOConfig) -> Path:
                     f"legal={e_leg:.2f} pins={e_pin:.2f} strike={e_str:.2f}",
                     flush=True,
                 )
-                eval_score = (e_str, e_pin, det_ret)
+                eval_score = (e_pin, e_str, det_ret) if layout_version == 4 else (e_str, e_pin, det_ret)
                 if eval_score > best_score:
                     best_score = eval_score
                     save(best_path)

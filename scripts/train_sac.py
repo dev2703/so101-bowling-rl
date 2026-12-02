@@ -227,7 +227,7 @@ def train(cfg: SACConfig) -> Path:
                     f"legal={e_leg:.2f} pins={e_pin:.2f} strike={e_str:.2f}",
                     flush=True,
                 )
-                eval_score = (e_str, e_pin, det_ret)
+                eval_score = (e_pin, e_str, det_ret) if layout_version == 4 else (e_str, e_pin, det_ret)
                 if eval_score > best_score:
                     best_score = eval_score
                     save(best_path)

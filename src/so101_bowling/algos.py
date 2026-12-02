@@ -38,8 +38,11 @@ def make_env(dr: bool, workspace_config: str = "") -> SO101BowlingEnv:
 
 def make_vector_env(num_envs: int, dr: bool, workspace_config: str = "") -> gym.vector.VectorEnv:
     env_fns = [partial(make_env, dr=dr, workspace_config=workspace_config) for _ in range(num_envs)]
-    vector_cls = gym.vector.AsyncVectorEnv if num_envs > 1 else gym.vector.SyncVectorEnv
-    return vector_cls(env_fns, autoreset_mode=gym.vector.AutoresetMode.SAME_STEP)
+    if num_envs > 1:
+        return gym.vector.AsyncVectorEnv(
+            env_fns, context="spawn", autoreset_mode=gym.vector.AutoresetMode.SAME_STEP
+        )
+    return gym.vector.SyncVectorEnv(env_fns, autoreset_mode=gym.vector.AutoresetMode.SAME_STEP)
 
 
 def env_layout_version(env: Any) -> int:

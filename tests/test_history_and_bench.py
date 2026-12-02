@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tarfile
 
+import gymnasium as gym
 import numpy as np
 import pytest
 import torch
@@ -484,5 +485,42 @@ def test_eval_and_load_any_actor_dispatch_sac_and_td3(tmp_path: Path):
             eval_script.parse_args(["--checkpoint", str(ckpt), "--episodes", "2"])
         )
         assert summary["episodes"] == 2
+
+
+def test_v4_best_score_ranks_mean_pins_and_async_spawn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    ws6 = str(Path(__file__).resolve().parents[1] / "configs" / "workspace_hard_6pin.yaml")
+    out_ckpt = tmp_path / "ppo_v4_rank.pt"
+    evals = iter([(-1.0, 1.0, 1.0, 1.0, 0.50), (15.0, 1.0, 1.0, 3.0, 0.20)])
+    monkeypatch.setattr(train_ppo, "_evaluate_greedy", lambda *_a, **_kw: next(evals))
+
+    cfg = train_ppo.PPOConfig(
+        total_steps=64,
+        rollout_steps=32,
+        batch_size=16,
+        epochs=1,
+        hidden=16,
+        eval_every=32,
+        eval_episodes=2,
+        save_every=0,
+        num_envs=1,
+        device="cpu",
+        workspace_config=ws6,
+        out=str(out_ckpt),
+    )
+    train_ppo.train(cfg)
+
+    final = torch.load(out_ckpt, map_location="cpu", weights_only=True)
+    assert final["best_score"] == [3.0, 0.2, 15.0]
+    best = torch.load(tmp_path / "ppo_v4_rank_best.pt", map_location="cpu", weights_only=True)
+    assert best["global_step"] == 64
+
+    envs = train_ppo._make_vector_env(train_ppo.PPOConfig(num_envs=2), 2)
+    try:
+        assert isinstance(envs, gym.vector.AsyncVectorEnv)
+        obs, _ = envs.reset(seed=[0, 1])
+        assert obs["actor"].shape == (2, ACTOR_OBS_DIM)
+        envs.step(np.zeros((2, 4), dtype=np.float32))
+    finally:
+        envs.close()
 
 
