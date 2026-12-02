@@ -6,21 +6,18 @@ The task is simple push a plastic bowling ball to knock 3-6 bowling pins. The re
 
 ## Overview
 
-- **Simulator (`M1`)**: MuJoCo 3-pin tabletop bowling environment (`SO101BowlingEnv`) with vendored SO-101 STL/MJCF assets, procedural hollow bowling pin meshes, `condim=6` rolling/sliding contact physics, domain randomization, a 4-phase delivery scorer (`DeliveryScorer`), and a 4-DOF damped-least-squares IK scripted baseline (`ScriptedPushController`).
-- **Asymmetric PPO (`M2`)**: Dual-camera (`wrist_cam` + `iphone_continuity_cam`, `64×112` frame-stacked RGB) deployable actor (`DualCameraActor`) trained with a privileged critic, visibility-masked auxiliary head, DrQ view shifts, and spawn-based vectorized environments (`SubprocVecBowlingEnv`).
-- **Real-Transfer Safety Bridge (`M3`)**: Thread-backed timestamped OpenCV cameras, full collision-volume MuJoCo FK safety guard with 16-corner servo-lag verification (`SafetyGuard`), LeRobot `SO101Follower` bridge (`SO101BowlingHardwareBridge`), passive camera gate, and trial harness (`scripts/run_real_transfer.py`).
-- **Asymmetric SAC (`M4`)**: Off-policy dual-camera SAC (`AsymmetricSACAgent`, `PrivilegedTwinQ`) with a generation-checked deduplicated raw-frame replay buffer (`RawFrameReplayBuffer`) and paired-seed baseline comparison (`scripts/compare_baselines.py`).
+- **Environment** (`src/so101_bowling/env.py`): state-based MuJoCo Gymnasium env (`SO101BowlingEnv`) for SO-101 3-pin tabletop bowling. 4-DOF continuous control with asymmetric `{"actor", "critic"}` observations (`ACTOR_OBS_DIM=37` real-robot-observable, `CRITIC_OBS_DIM=69` privileged incl. DR params) and optional domain randomization.
+- **Scorer** (`scorer.py`): `DeliveryScorer` tracks the delivery phase (`APPROACH → PUSHING → RELEASED / INVALID`), shaping/contact rewards, and termination reasons.
+- **Config** (`config.py`, `configs/`): `workspace.yaml` (scene, reward, DR), `ppo.yaml` (training), `so101_calibration.yaml` (servo calibration + sim↔hardware unit conversion).
+- **PPO** (`policy.py`, `scripts/train.py`, `scripts/eval.py`): self-contained PyTorch actor-critic with a privileged critic and running obs normalization.
+- **Hardware bridge** (`scripts/run_real.py`): safety-guarded LeRobot SO-101 bridge with `shadow`, `replay` and `tandem` modes, dry-run by default.
 
 ## Setup
 
 ```bash
 uv sync --extra dev
-# Optional: for live SO-101 hardware
+# Optional cmd for plugging in real So101
 uv sync --extra dev --extra hardware
-# Optional: for Hugging Face Hub uploads/downloads
-uv sync --extra dev --extra hub
-# Optional: for Weights & Biases experiment tracking
-uv sync --extra dev --extra tracking
 ```
 
 ## Testing
@@ -34,69 +31,35 @@ On headless Linux (CI / Colab), set `MUJOCO_GL=egl` (GPU) or `MUJOCO_GL=osmesa` 
 ## Training & Evaluation
 
 ```bash
-# Run single-batch overfit & NaN/Inf preflight before full training
-uv run python scripts/train_ppo.py --config configs/ppo_dr.yaml --preflight
-uv run python scripts/train_sac.py --config configs/sac_dr.yaml --preflight
+# Train PPO; every PPOConfig field is also a CLI flag that overrides the YAML
+uv run python scripts/train.py --config configs/ppo.yaml --out checkpoints/ppo.pt
+uv run python scripts/train.py --config configs/ppo.yaml --no-dr --num-envs 4
 
-# Train Asymmetric PPO (nominal or domain-randomized)
-uv run python scripts/train_ppo.py --config configs/ppo.yaml --run-dir runs/ppo
-uv run python scripts/train_ppo.py --config configs/ppo_dr.yaml --run-dir runs/ppo_dr
+# Resume from a checkpoint
+uv run python scripts/train.py --config configs/ppo.yaml --resume checkpoints/ppo_latest.pt
 
-# Train Asymmetric SAC (nominal or domain-randomized)
-uv run python scripts/train_sac.py --config configs/sac.yaml --out-dir runs/sac
-uv run python scripts/train_sac.py --config configs/sac_dr.yaml --out-dir runs/sac_dr
+# Evaluate a checkpoint (deterministic by default; --stochastic samples actions)
+uv run python scripts/eval.py --checkpoint checkpoints/ppo_best.pt --episodes 20
 
-# Teacher-Student pipeline: Stage 1 Privileged PPO Teacher -> Stage 2 Online DAgger
-uv run python scripts/colab_train.py \
-  --algo teacher --config configs/teacher_dr.yaml --run-dir runs/teacher_dr --mujoco-gl ""
-uv run python scripts/colab_train.py \
-  --algo dagger --config configs/dagger_dr.yaml \
-  --teacher-checkpoint runs/teacher_dr/best_teacher.pt --run-dir runs/dagger_dr
-
-# Evaluate a standalone exported actor (PPO, SAC, or DAgger)
-uv run python scripts/eval_ppo.py --checkpoint runs/sac/actor_best.pt --episodes 20 --ablate-cameras
-
-# Paired-seed comparison: scripted 4-DOF vs PPO vs SAC
-uv run python scripts/compare_baselines.py \
-  --episodes 20 \
-  --ppo-checkpoint runs/ppo/best_actor.pt \
-  --sac-checkpoint runs/sac/actor_best.pt
+# Random-policy baseline, or watch in the viewer (use mjpython on macOS)
+uv run python scripts/eval.py --random --episodes 10 --seed 0
+uv run python scripts/eval.py --checkpoint checkpoints/ppo_best.pt --gui
 ```
 
-## Real-Transfer Harness
+## Real-Robot
 
 ```bash
-# 1. Passive camera gate (no motor commands)
-uv run python scripts/run_real_transfer.py passive-gate --out-dir runs/gate --samples 40
+# 1. Shadow: small ±0.15 rad steps per joint, compared against sim (confirm joint signs here)
+uv run python scripts/run_real.py shadow
+uv run python scripts/run_real.py shadow --live --port /dev/tty.usbmodemXXXX
 
-# 2. Dry-run trials (safe, no motor commands)
-uv run python scripts/run_real_transfer.py run-trials \
-  --checkpoint runs/sac/actor_best.pt --policy-name sac --trials 5 --out-dir runs/dry
+# 2. Replay: roll out a dr=False policy in sim, then replay it open-loop on the arm
+uv run python scripts/run_real.py replay --checkpoint checkpoints/ppo_best.pt \
+  --live --port /dev/tty.usbmodemXXXX --joint-signs 1,1,1,1,1
 
-# 3. Live trials (requires calibrated SO-101 JSON)
-uv run python scripts/run_real_transfer.py run-trials \
-  --checkpoint runs/sac/actor_best.pt --policy-name sac --trials 10 \
-  --calibration path/to/follower.json --live --out-dir runs/live
+# 3. Tandem: closed-loop policy in a sim twin kept in sync with the real arm
+uv run python scripts/run_real.py tandem --checkpoint checkpoints/ppo_best.pt \
+  --live --port /user/tty.usbmodemXXXX --joint-signs 1,1,1,1,1
 ```
 
-## Datasets & Training
-
-```bash
-# Collect dual-camera scripted 4-DOF demo episodes
-uv run python scripts/collect_dataset.py --out-dir data/demos --episodes 100 --dr --only-legal
-
-# Warm-start SAC from demos and resume from checkpoint if interrupted
-uv run python scripts/train_sac.py --out-dir runs/sac --dr --demo-dataset data/demos
-uv run python scripts/train_sac.py --out-dir runs/sac --dr --resume runs/sac/checkpoint_latest.pt
-
-# End-to-end headless GPU training on Colab Pro or modal script (MUJOCO_GL=egl + auto HF Hub & W&B)
-uv run python scripts/colab_train.py \
-  --algo sac --total-timesteps 100000 --collect-demos 100 --dr \
-  --wandb-project so101-bowling-rl \
-  --hf-dataset-repo <user>/so101-bowling-demos \
-  --hf-model-repo <user>/so101-bowling-sac
-
-# Manually push model or dataset to Hugging Face Hub
-uv run python scripts/push_to_hub.py model --run-dir runs/sac --repo-id <user>/so101-bowling-sac
-uv run python scripts/push_to_hub.py dataset --dataset-dir data/demos --repo-id <user>/so101-bowling-demos
-```
+`--joint-signs` (5 comma-separated ±1 values) is required for live `replay`/`tandem`; determine them in `shadow` first. `--robot-id` selects the LeRobot calibration (default `aligned_follower`).
