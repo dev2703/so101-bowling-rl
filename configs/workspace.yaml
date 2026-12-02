@@ -24,7 +24,6 @@ ball:
   rgba: [0.08, 0.34, 0.86, 1.0]
 
 pin:
-  count: 3
   height: 0.1778
   belly_radius: 0.03435
   neck_radius: 0.01615

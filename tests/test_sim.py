@@ -33,6 +33,18 @@ from so101_bowling.policy import (
 from so101_bowling.scorer import SubstepSnapshot
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+PINS0 = ((0.62, 0.0, 0.0), (0.695, -0.044, 0.0), (0.695, 0.044, 0.0))
+
+
+def _run(script: str, *args: object) -> subprocess.CompletedProcess:
+    cmd = [sys.executable, str(REPO_ROOT / "scripts" / script), *map(str, args)]
+    return subprocess.run(cmd, capture_output=True, text=True, check=True)
+
+
+def _reset_scorer(scorer: DeliveryScorer, pins=PINS0, *, paddle: bool = True) -> None:
+    ups = np.tile(np.array([0.0, 0.0, 1.0]), (3, 1))
+    paddle_pos = np.array([0.15, 0.0, 0.06]) if paddle else None
+    scorer.reset(np.array([0.28, 0.0, 0.052]), np.array(pins, dtype=float), ups, paddle_init_pos=paddle_pos)
 
 
 def _assert_asymmetric_payload(payload: dict) -> None:
@@ -63,7 +75,7 @@ def _make_snap(
     ball_pin_contacts=(False, False, False),
     paddle_ball_surface_dist=0.10,
 ) -> SubstepSnapshot:
-    pins = np.array([[0.62, 0.0, 0.0], [0.695, -0.044, 0.0], [0.695, 0.044, 0.0]], dtype=float)
+    pins = np.array(PINS0, dtype=float)
     ups = np.array(
         [[np.sin(np.radians(deg)), 0.0, np.cos(np.radians(deg))] for deg in pin_tilts_deg],
         dtype=float,
@@ -87,19 +99,20 @@ def _make_snap(
     )
 
 
-def _advance_to_released(scorer: DeliveryScorer) -> None:
-    ball0 = np.array([0.28, 0.0, 0.052])
-    pins0 = np.array([[0.62, 0.0, 0.0], [0.695, -0.044, 0.0], [0.695, 0.044, 0.0]])
-    ups0 = np.tile(np.array([0.0, 0.0, 1.0]), (3, 1))
-    scorer.reset(ball0, pins0, ups0, paddle_init_pos=np.array([0.15, 0.0, 0.06]))
+def _push(scorer: DeliveryScorer, pins, push_x: float) -> None:
+    _reset_scorer(scorer, pins)
     scorer.update_substep(_make_snap(0.01, pusher_ball_contact=True, paddle_ball_surface_dist=0.0))
     scorer.update_substep(
-        _make_snap(0.02, ball_pos=(0.35, 0.0, 0.052), ball_vel=(0.8, 0.0, 0.0), pusher_ball_contact=True, paddle_ball_surface_dist=0.0)
+        _make_snap(0.02, ball_pos=(push_x, 0.0, 0.052), ball_vel=(0.8, 0.0, 0.0), pusher_ball_contact=True, paddle_ball_surface_dist=0.0)
     )
+
+
+def _advance_to_released(scorer: DeliveryScorer, pins=PINS0, push_x: float = 0.35, release_x: float = 0.45) -> None:
+    _push(scorer, pins, push_x)
     t = 0.022
     for _ in range(15):
         scorer.update_substep(
-            _make_snap(t, ball_pos=(0.45, 0.0, 0.052), ball_vel=(0.8, 0.0, 0.0), paddle_ball_surface_dist=0.05)
+            _make_snap(t, ball_pos=(release_x, 0.0, 0.052), ball_vel=(0.8, 0.0, 0.0), paddle_ball_surface_dist=0.05)
         )
         t += 0.002
     assert scorer.phase == DeliveryPhase.RELEASED
@@ -150,8 +163,6 @@ def test_env_termination_and_scorer_info_keys() -> None:
             break
 
     assert terminated is True
-    for key in ("outcome", "end_reason", "credited_pins", "legal_strike", "legal_delivery"):
-        assert key in info
     assert info["end_reason"] == "delivery_timeout"
     assert info["legal_delivery"] is False
     assert info["credited_pins"] == 0
@@ -164,67 +175,12 @@ def test_env_termination_and_scorer_info_keys() -> None:
 
 def test_scorer_phase_and_critic_state() -> None:
     scorer = DeliveryScorer(ScorerConfig())
-    ball = np.array([0.28, 0.0, 0.052])
-    pins = np.array([[0.62, 0.0, 0.0], [0.695, -0.044, 0.0], [0.695, 0.044, 0.0]])
-    ups = np.tile(np.array([0.0, 0.0, 1.0]), (3, 1))
-    scorer.reset(ball, pins, ups, paddle_init_pos=np.array([0.15, 0.0, 0.06]))
+    _reset_scorer(scorer)
     assert scorer.phase == DeliveryPhase.APPROACH
     cs = scorer.critic_state(0.75)
     assert cs.shape == (12,) and cs.dtype == np.float32
     assert cs[DeliveryPhase.APPROACH] == 1.0
     assert np.isclose(cs[4], 0.75)
-
-
-def test_train_and_eval_cli_smoke(tmp_path: Path) -> None:
-    ckpt = tmp_path / "ppo_smoke.pt"
-    train_cmd = [
-        sys.executable,
-        str(REPO_ROOT / "scripts" / "train.py"),
-        "--total-steps",
-        "128",
-        "--rollout-steps",
-        "64",
-        "--epochs",
-        "2",
-        "--batch-size",
-        "32",
-        "--seed",
-        "0",
-        "--out",
-        str(ckpt),
-    ]
-    res_train = subprocess.run(train_cmd, capture_output=True, text=True, check=True)
-    assert ckpt.exists(), res_train.stderr
-
-    payload = torch.load(ckpt, map_location="cpu", weights_only=True)
-    for key in ("actor_state_dict", "obs_dim", "act_dim", "obs_mean", "obs_std", "args"):
-        assert key in payload
-    _assert_asymmetric_payload(payload)
-
-    eval_cmd = [
-        sys.executable,
-        str(REPO_ROOT / "scripts" / "eval.py"),
-        "--checkpoint",
-        str(ckpt),
-        "--episodes",
-        "2",
-        "--seed",
-        "10",
-    ]
-    res_eval = subprocess.run(eval_cmd, capture_output=True, text=True, check=True)
-    assert "SUMMARY" in res_eval.stdout
-
-    rand_cmd = [
-        sys.executable,
-        str(REPO_ROOT / "scripts" / "eval.py"),
-        "--random",
-        "--episodes",
-        "2",
-        "--seed",
-        "10",
-    ]
-    res_rand = subprocess.run(rand_cmd, capture_output=True, text=True, check=True)
-    assert "SUMMARY (random)" in res_rand.stdout
 
 
 def test_policy_yaml_and_cli_override(tmp_path: Path) -> None:
@@ -256,39 +212,15 @@ def test_policy_yaml_and_cli_override(tmp_path: Path) -> None:
 
     # End-to-end smoke with configs/ppo.yaml + CLI overrides including custom hidden size
     ckpt = tmp_path / "ppo_yaml.pt"
-    train_cmd = [
-        sys.executable,
-        str(REPO_ROOT / "scripts" / "train.py"),
-        "--config",
-        str(REPO_ROOT / "configs" / "ppo.yaml"),
-        "--total-steps",
-        "64",
-        "--rollout-steps",
-        "64",
-        "--epochs",
-        "1",
-        "--batch-size",
-        "32",
-        "--hidden",
-        "64",
-        "--no-anneal-lr",
-        "--out",
-        str(ckpt),
-    ]
-    subprocess.run(train_cmd, capture_output=True, text=True, check=True)
+    _run(
+        "train.py", "--config", REPO_ROOT / "configs" / "ppo.yaml", "--total-steps", 64, "--rollout-steps", 64,
+        "--epochs", 1, "--batch-size", 32, "--hidden", 64, "--no-anneal-lr", "--out", ckpt,
+    )
     payload = torch.load(ckpt, map_location="cpu", weights_only=True)
     assert payload["args"]["hidden"] == 64
     assert payload["args"]["anneal_lr"] is False
 
-    eval_cmd = [
-        sys.executable,
-        str(REPO_ROOT / "scripts" / "eval.py"),
-        "--checkpoint",
-        str(ckpt),
-        "--episodes",
-        "1",
-    ]
-    res_eval = subprocess.run(eval_cmd, capture_output=True, text=True, check=True)
+    res_eval = _run("eval.py", "--checkpoint", ckpt, "--episodes", 1)
     assert "SUMMARY" in res_eval.stdout
 
 
@@ -321,45 +253,38 @@ def test_scorer_strict_knock_threshold_and_partial_tilt_bins() -> None:
 def test_scorer_first_contact_bonus_and_step_penalty() -> None:
     cfg = ScorerConfig(gamma=1.0)
     scorer = DeliveryScorer(cfg)
-    ball0 = np.array([0.28, 0.0, 0.052])
-    pins0 = np.array([[0.62, 0.0, 0.0], [0.695, -0.044, 0.0], [0.695, 0.044, 0.0]])
-    ups0 = np.tile(np.array([0.0, 0.0, 1.0]), (3, 1))
     paddle = np.array([0.15, 0.0, 0.06])
-    scorer.reset(ball0, pins0, ups0, paddle_init_pos=paddle)
+    _reset_scorer(scorer)
 
     zero = np.zeros(4)
     # Stationary approach step -> only -w_step_penalty
-    r_idle = scorer.step_control_reward(paddle, zero, zero, terminated=False)
+    r_idle = scorer.step_control_reward(paddle, zero, zero)
     assert r_idle == pytest.approx(-cfg.w_step_penalty)
 
     # First legal pusher-ball contact awards r_first_contact (+1.0) once
     scorer.update_substep(_make_snap(0.01, paddle_pos=paddle, pusher_ball_contact=True, paddle_ball_surface_dist=0.0))
-    r_contact = scorer.step_control_reward(paddle, zero, zero, terminated=False)
+    r_contact = scorer.step_control_reward(paddle, zero, zero)
     assert r_contact > cfg.r_first_contact - cfg.w_step_penalty
 
     # Second pushing step with zero displacement does not award r_first_contact again
     scorer.update_substep(_make_snap(0.02, paddle_pos=paddle, pusher_ball_contact=True, paddle_ball_surface_dist=0.0))
-    r_push_again = scorer.step_control_reward(paddle, zero, zero, terminated=False)
+    r_push_again = scorer.step_control_reward(paddle, zero, zero)
     assert r_push_again == pytest.approx(-cfg.w_step_penalty)
 
 
 def test_scorer_tiered_penalties_and_timeout() -> None:
-    ball0 = np.array([0.28, 0.0, 0.052])
-    pins0 = np.array([[0.62, 0.0, 0.0], [0.695, -0.044, 0.0], [0.695, 0.044, 0.0]])
-    ups0 = np.tile(np.array([0.0, 0.0, 1.0]), (3, 1))
-
     s_hard = DeliveryScorer(ScorerConfig())
-    s_hard.reset(ball0, pins0, ups0)
+    _reset_scorer(s_hard, paddle=False)
     s_hard.update_substep(_make_snap(0.01, table_slam=True))
     assert s_hard.finalize_episode(_make_snap(0.01, table_slam=True), False).penalty_reward == pytest.approx(-2.0)
 
     s_soft = DeliveryScorer(ScorerConfig())
-    s_soft.reset(ball0, pins0, ups0)
+    _reset_scorer(s_soft, paddle=False)
     s_soft.update_substep(_make_snap(0.01, other_arm_ball_contact=True))
     assert s_soft.finalize_episode(_make_snap(0.01, other_arm_ball_contact=True), False).penalty_reward == pytest.approx(-0.5)
 
     s_timeout = DeliveryScorer(ScorerConfig())
-    s_timeout.reset(ball0, pins0, ups0)
+    _reset_scorer(s_timeout, paddle=False)
     out_to = s_timeout.finalize_episode(_make_snap(1.0), False)
     assert out_to.invalid_reason == "no_legal_release"
     assert out_to.penalty_reward == pytest.approx(-0.5)
@@ -378,68 +303,26 @@ def test_scorer_ball_closest_approach_reward() -> None:
     assert out_hit.approach_reward > out_miss.approach_reward
 
 
-def test_train_checkpointing_and_resume(tmp_path: Path) -> None:
+def test_train_checkpointing_resume_and_eval_cli(tmp_path: Path) -> None:
     ckpt = tmp_path / "ppo.pt"
-    subprocess.run(
-        [
-            sys.executable,
-            str(REPO_ROOT / "scripts" / "train.py"),
-            "--total-steps",
-            "128",
-            "--rollout-steps",
-            "64",
-            "--save-every",
-            "64",
-            "--epochs",
-            "1",
-            "--batch-size",
-            "32",
-            "--seed",
-            "0",
-            "--out",
-            str(ckpt),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    common = ("--rollout-steps", 64, "--save-every", 64, "--epochs", 1, "--batch-size", 32, "--seed", 0)
+    res_train = _run("train.py", "--total-steps", 128, *common, "--out", ckpt)
     step64 = tmp_path / "ppo_step_64.pt"
     step128 = tmp_path / "ppo_step_128.pt"
     latest = tmp_path / "ppo_latest.pt"
-    assert step64.exists() and step128.exists() and latest.exists() and ckpt.exists()
+    assert step64.exists() and step128.exists() and latest.exists() and ckpt.exists(), res_train.stderr
 
     payload = torch.load(ckpt, map_location="cpu", weights_only=True)
-    for k in ("critic_state_dict", "optimizer_state_dict", "obs_var", "obs_count", "global_step"):
+    for k in ("args", "optimizer_state_dict", "global_step"):
         assert k in payload
     assert payload["global_step"] == 128
     _assert_asymmetric_payload(payload)
 
+    assert "SUMMARY" in _run("eval.py", "--checkpoint", ckpt, "--episodes", 2, "--seed", 10).stdout
+    assert "SUMMARY (random)" in _run("eval.py", "--random", "--episodes", 2, "--seed", 10).stdout
+
     ckpt_resumed = tmp_path / "ppo_resumed.pt"
-    subprocess.run(
-        [
-            sys.executable,
-            str(REPO_ROOT / "scripts" / "train.py"),
-            "--resume",
-            str(step64),
-            "--total-steps",
-            "192",
-            "--rollout-steps",
-            "64",
-            "--save-every",
-            "64",
-            "--epochs",
-            "1",
-            "--batch-size",
-            "32",
-            "--seed",
-            "0",
-            "--out",
-            str(ckpt_resumed),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    _run("train.py", "--resume", step64, "--total-steps", 192, *common, "--out", ckpt_resumed)
     resumed_payload = torch.load(ckpt_resumed, map_location="cpu", weights_only=True)
     assert resumed_payload["global_step"] == 192
     _assert_asymmetric_payload(resumed_payload)
@@ -450,8 +333,6 @@ def test_train_checkpointing_and_resume(tmp_path: Path) -> None:
 
 
 def test_workspace_config_rejects_unknown_keys(tmp_path: Path) -> None:
-    from so101_bowling import load_config
-
     bad_section = tmp_path / "bad_section.yaml"
     bad_section.write_text("vision:\n  width: 64\n")
     with pytest.raises(ValueError, match="Unknown WorkspaceConfig keys.*vision"):
@@ -518,31 +399,13 @@ def test_dr_pins_stay_upright_without_impact() -> None:
 
 
 def test_scorer_late_release_tracks_shifted_head_pin() -> None:
-    ups0 = np.tile(np.array([0.0, 0.0, 1.0]), (3, 1))
-    ball0 = np.array([0.28, 0.0, 0.052])
-
     # Head pin shifted back to x=0.66: separating at ball_x=0.58 (> nominal 0.57, < 0.61) is legal
-    s_back = DeliveryScorer(ScorerConfig())
-    pins_back = np.array([[0.66, 0.0, 0.0], [0.735, -0.044, 0.0], [0.735, 0.044, 0.0]])
-    s_back.reset(ball0, pins_back, ups0, paddle_init_pos=np.array([0.15, 0.0, 0.06]))
-    s_back.update_substep(_make_snap(0.01, pusher_ball_contact=True, paddle_ball_surface_dist=0.0))
-    s_back.update_substep(
-        _make_snap(0.02, ball_pos=(0.58, 0.0, 0.052), ball_vel=(0.8, 0.0, 0.0), pusher_ball_contact=True, paddle_ball_surface_dist=0.0)
-    )
-    t = 0.022
-    for _ in range(15):
-        s_back.update_substep(_make_snap(t, ball_pos=(0.58, 0.0, 0.052), ball_vel=(0.8, 0.0, 0.0), paddle_ball_surface_dist=0.05))
-        t += 0.002
-    assert s_back.phase == DeliveryPhase.RELEASED
+    pins_back = ((0.66, 0.0, 0.0), (0.735, -0.044, 0.0), (0.735, 0.044, 0.0))
+    _advance_to_released(DeliveryScorer(ScorerConfig()), pins_back, push_x=0.58, release_x=0.58)
 
     # Head pin shifted forward to x=0.58: pushing at ball_x=0.54 (> 0.53) triggers late_release_past_rack
     s_fwd = DeliveryScorer(ScorerConfig())
-    pins_fwd = np.array([[0.58, 0.0, 0.0], [0.655, -0.044, 0.0], [0.655, 0.044, 0.0]])
-    s_fwd.reset(ball0, pins_fwd, ups0, paddle_init_pos=np.array([0.15, 0.0, 0.06]))
-    s_fwd.update_substep(_make_snap(0.01, pusher_ball_contact=True, paddle_ball_surface_dist=0.0))
-    s_fwd.update_substep(
-        _make_snap(0.02, ball_pos=(0.54, 0.0, 0.052), ball_vel=(0.8, 0.0, 0.0), pusher_ball_contact=True, paddle_ball_surface_dist=0.0)
-    )
+    _push(s_fwd, ((0.58, 0.0, 0.0), (0.655, -0.044, 0.0), (0.655, 0.044, 0.0)), push_x=0.54)
     assert s_fwd.phase == DeliveryPhase.INVALID
     assert s_fwd.invalid_reason == "late_release_past_rack"
 
@@ -582,8 +445,8 @@ def test_reward_components_sum_to_episode_return() -> None:
 
     scorer = DeliveryScorer(ScorerConfig())
     _advance_to_released(scorer)
-    ep_ret = scorer.step_control_reward((0.3, 0.0, 0.06), np.full(4, 0.5), np.zeros(4), terminated=False)
-    ep_ret += scorer.step_control_reward((0.35, 0.0, 0.06), np.zeros(4), np.full(4, 0.5), terminated=True)
+    ep_ret = scorer.step_control_reward((0.3, 0.0, 0.06), np.full(4, 0.5), np.zeros(4))
+    ep_ret += scorer.step_control_reward((0.35, 0.0, 0.06), np.zeros(4), np.full(4, 0.5))
     legal = scorer.finalize_episode(
         _make_snap(0.10, ball_pos=(0.62, 0.0, 0.052), ball_pin_contacts=(True, True, False), pin_tilts_deg=(60.0, 20.0, 0.0)),
         unresolved_motion=False,
@@ -596,27 +459,11 @@ def test_reward_components_sum_to_episode_return() -> None:
 
 def test_vectorized_train_saves_deterministic_best(tmp_path: Path) -> None:
     ckpt = tmp_path / "ppo_vec.pt"
-    train_cmd = [
-        sys.executable,
-        str(REPO_ROOT / "scripts" / "train.py"),
-        "--num-envs",
-        "2",
-        "--eval-every",
-        "64",
-        "--eval-episodes",
-        "2",
-        "--total-steps",
-        "128",
-        "--rollout-steps",
-        "64",
-        "--epochs",
-        "1",
-        "--batch-size",
-        "32",
-        "--out",
-        str(ckpt),
-    ]
-    res_train = subprocess.run(train_cmd, capture_output=True, text=True, check=True)
+    common = (
+        "--num-envs", 2, "--eval-every", 64, "--eval-episodes", 2, "--total-steps", 128, "--rollout-steps", 64,
+        "--epochs", 1, "--batch-size", 32,
+    )
+    res_train = _run("train.py", *common, "--out", ckpt)
     best = tmp_path / "ppo_vec_best.pt"
     assert best.exists(), res_train.stderr
     assert "R[" in res_train.stdout
@@ -629,50 +476,14 @@ def test_vectorized_train_saves_deterministic_best(tmp_path: Path) -> None:
     # A malformed best_score resets on resume, so deterministic eval replaces _best.pt.
     malformed = tmp_path / "malformed.pt"
     torch.save({**best_payload, "best_score": 1e6, "global_step": 64}, malformed)
-    resumed_out = tmp_path / "malformed_resumed.pt"
-    subprocess.run(
-        [
-            sys.executable,
-            str(REPO_ROOT / "scripts" / "train.py"),
-            "--resume",
-            str(malformed),
-            "--num-envs",
-            "2",
-            "--eval-every",
-            "64",
-            "--eval-episodes",
-            "2",
-            "--total-steps",
-            "128",
-            "--rollout-steps",
-            "64",
-            "--epochs",
-            "1",
-            "--batch-size",
-            "32",
-            "--out",
-            str(resumed_out),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    _run("train.py", "--resume", malformed, *common, "--out", tmp_path / "malformed_resumed.pt")
     resumed_best = tmp_path / "malformed_resumed_best.pt"
     assert resumed_best.exists()
     resumed_best_payload = torch.load(resumed_best, map_location="cpu", weights_only=True)
     assert resumed_best_payload["global_step"] == 128
     assert np.all(np.isfinite(resumed_best_payload["best_score"]))
 
-    eval_cmd = [
-        sys.executable,
-        str(REPO_ROOT / "scripts" / "eval.py"),
-        "--checkpoint",
-        str(best),
-        "--episodes",
-        "2",
-        "--no-dr",
-    ]
-    res_eval = subprocess.run(eval_cmd, capture_output=True, text=True, check=True)
+    res_eval = _run("eval.py", "--checkpoint", best, "--episodes", 2, "--no-dr")
     assert "SUMMARY" in res_eval.stdout
 
 

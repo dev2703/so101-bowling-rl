@@ -66,7 +66,6 @@ class BallConfig:
 
 @dataclass(frozen=True)
 class PinConfig:
-    count: int = 3
     height: float = 0.1778
     belly_radius: float = 0.03435
     neck_radius: float = 0.01615
@@ -189,7 +188,6 @@ class WorkspaceConfig:
 
 @dataclass(frozen=True)
 class JointCalibration:
-    name: str
     range_min: int
     range_max: int
     norm_mode: str
@@ -235,16 +233,8 @@ def load_config(path: str | Path | None = None) -> WorkspaceConfig:
     unknown = sorted(map(str, set(raw) - {f.name for f in fields(WorkspaceConfig)}))
     if unknown:
         raise ValueError(f"Unknown WorkspaceConfig keys in {cfg_path}: {', '.join(unknown)}")
-    return WorkspaceConfig(
-        robot=_build_section(RobotConfig, raw.get("robot", {})),
-        ball=_build_section(BallConfig, raw.get("ball", {})),
-        pin=_build_section(PinConfig, raw.get("pin", {})),
-        table=_build_section(TableConfig, raw.get("table", {})),
-        camera=_build_section(CameraConfig, raw.get("camera", {})),
-        delivery=_build_section(DeliveryConfig, raw.get("delivery", {})),
-        reward=_build_section(RewardConfig, raw.get("reward", {})),
-        dr=_build_section(DRConfig, raw.get("dr", {})),
-    )
+    hints = get_type_hints(WorkspaceConfig)
+    return WorkspaceConfig(**{name: _build_section(hints[name], raw.get(name, {})) for name in hints})
 
 
 def load_calibration(yaml_path: str | Path | None = None) -> CalibrationMap:
@@ -256,7 +246,6 @@ def load_calibration(yaml_path: str | Path | None = None) -> CalibrationMap:
     raw_joints: dict[str, dict[str, Any]] = raw.get("joints", {})
     joints = {
         name: JointCalibration(
-            name=name,
             range_min=int(raw_joints[name]["range_min"]),
             range_max=int(raw_joints[name]["range_max"]),
             norm_mode=str(raw_joints[name]["norm_mode"]),

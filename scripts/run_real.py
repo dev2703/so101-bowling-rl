@@ -98,9 +98,9 @@ class _DryRunArm:
             max_relative_target=dict(MAX_RELATIVE_TARGET), disable_torque_on_disconnect=True,
         )
         self.calibration = {
-            j: SimpleNamespace(id=i + 1, drive_mode=jc.drive_mode, homing_offset=jc.homing_offset,
+            j: SimpleNamespace(drive_mode=jc.drive_mode, homing_offset=jc.homing_offset,
                                range_min=jc.range_min, range_max=jc.range_max)
-            for i, (j, jc) in enumerate(cal.joints.items())
+            for j, jc in cal.joints.items()
         }
         q0 = {j: float(home6[j]) + off for j, off in zip(ALL_JOINTS, (0.02, -0.02, 0.02, -0.02, 0.0, 0.0))}
         hw0 = mjcf_to_hw(q0, cal, signs)
@@ -136,7 +136,7 @@ class _DryRunArm:
         self.bus.disconnect(disable_torque=self.config.disable_torque_on_disconnect)
 
 
-def make_robot(port: str, robot_id: str = DEFAULT_ROBOT_ID) -> Any:
+def make_robot(port: str, robot_id: str) -> Any:
     try:
         from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
     except ImportError as exc:
@@ -222,11 +222,11 @@ class Runner:
 
     def __init__(self, robot: Any, cal: CalibrationMap, guard: SafetyGuard, home6: Mapping[str, float], *,
                  signs: Mapping[str, float] | None = None, dt_s: float = 0.05, live: bool = False,
-                 clock: Callable[[], float] = time.perf_counter, sleep_fn: Callable[[float], None] | None = None) -> None:
+                 clock: Callable[[], float] = time.perf_counter) -> None:
         self.robot, self.cal, self.guard = robot, cal, guard
         self.home6, self.signs, self.dt_s, self._live = {j: float(home6[j]) for j in ALL_JOINTS}, signs, float(dt_s), bool(live)
         self.clock = clock
-        self.sleep_fn = sleep_fn if sleep_fn is not None else (time.sleep if live else (lambda _s: None))
+        self.sleep_fn = time.sleep if live else (lambda _s: None)
         self.q_meas: dict[str, float] | None = None
         self.last_target = dict(self.home6)
         self.sigint_requested = self.interrupted = False
@@ -252,7 +252,7 @@ class Runner:
             "loop_ms": np.asarray(self.loop_ms, dtype=np.float64),
         }
 
-    def connect_and_verify(self) -> dict[str, float]:
+    def connect_and_verify(self) -> None:
         verify_calibration(self.robot, self.cal)
         if self._live:
             print("NOTE: support/power-cycle arm before connect (configure() briefly disables torque).", flush=True)
@@ -284,7 +284,6 @@ class Runner:
         except SafetyFault as exc:
             raise SafetyFault(f"{exc} — move the arm closer to home by hand") from exc
         self.q_meas, self.last_target = q0, dict(q0)
-        return q0
 
     def tick(self, target6: Mapping[str, float], *, enforce_sigint: bool = True,
              record: bool = True, target_limit_slack: float = 0.0) -> dict[str, float]:

@@ -104,9 +104,9 @@ class SO101BowlingEnv(gym.Env):
         self._all_qpos_addrs = self.model.jnt_qposadr[ids.all_joint_ids]
 
         self._arm_geoms = np.array(sorted(ids.arm_geom_ids), dtype=np.intp)
-        self._arm_aabb = self.model.geom_aabb[self._arm_geoms].reshape(-1, 2, 3)
-        self._arm_aabb_c = self._arm_aabb[:, 0].copy()
-        self._arm_aabb_h = self._arm_aabb[:, 1].copy()
+        arm_aabb = self.model.geom_aabb[self._arm_geoms].reshape(-1, 2, 3)
+        self._arm_aabb_c = arm_aabb[:, 0].copy()
+        self._arm_aabb_h = arm_aabb[:, 1].copy()
         self._pusher_set = frozenset(ids.pusher_geom_ids)
         self._arm_set = frozenset(ids.arm_geom_ids)
         self._table_set = frozenset(ids.table_geom_ids)
@@ -145,7 +145,6 @@ class SO101BowlingEnv(gym.Env):
                 staging_clearance_m=d.staging_clearance_m,
                 foul_line_x=d.foul_line_x,
                 release_line_x=d.release_line_x,
-                rack_x_nom=self.cfg.pin.positions[0][0],
                 min_push_disp_m=d.min_push_disp_m,
                 min_launch_speed_mps=d.min_launch_speed_mps,
                 target_launch_speed_mps=d.target_launch_speed_mps,
@@ -337,7 +336,7 @@ class SO101BowlingEnv(gym.Env):
             self._step_count * self._control_dt, self.delivery_timeout_s
         )
         reward = self.scorer.step_control_reward(
-            snap.paddle_pos, applied_delta / scale, self._prev_delta / scale, terminated=done
+            snap.paddle_pos, applied_delta / scale, self._prev_delta / scale
         )
         self._prev_delta = applied_delta
 
@@ -460,12 +459,8 @@ class SO101BowlingEnv(gym.Env):
             q += self.np_random.normal(0.0, std, size=q.shape)
         return q
 
-    def _observation(
-        self, q_actor: np.ndarray, qd_actor: np.ndarray, ball_vel_actor: np.ndarray | None = None
-    ) -> dict[str, np.ndarray]:
+    def _observation(self, q_actor: np.ndarray, qd_actor: np.ndarray) -> dict[str, np.ndarray]:
         snap, ids = self._last_snapshot, self.ids
-        if ball_vel_actor is None:
-            ball_vel_actor = self._last_ball_vel_actor
         prev_delta = self._prev_delta / self.max_action_rad
         rack_to_ball = snap.pin_positions[:, :2].mean(axis=0) - snap.ball_pos[:2]
         remaining = max(0.0, 1.0 - self._step_count * self._control_dt / self.delivery_timeout_s)
@@ -475,7 +470,7 @@ class SO101BowlingEnv(gym.Env):
             prev_delta,
             snap.paddle_pos,
             snap.ball_pos,
-            ball_vel_actor,
+            self._last_ball_vel_actor,
             snap.ball_pos[:2] - self._init_ball_xy,
             snap.ball_pos - snap.paddle_pos,
             snap.pin_positions[:, :2].ravel(),

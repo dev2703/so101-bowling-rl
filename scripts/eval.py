@@ -74,7 +74,6 @@ def evaluate(args: argparse.Namespace) -> dict[str, object]:
                 if use_random:
                     act = rng.uniform(-1.0, 1.0, size=env.action_space.shape).astype(np.float32)
                 else:
-                    assert actor is not None and obs_mean is not None and obs_std is not None
                     norm_obs = np.clip((obs["actor"] - obs_mean) / obs_std, -10.0, 10.0).astype(np.float32)
                     with torch.no_grad():
                         dist = actor.dist(torch.from_numpy(norm_obs).unsqueeze(0))
@@ -120,7 +119,6 @@ def evaluate(args: argparse.Namespace) -> dict[str, object]:
         if viewer is not None:
             viewer.close()
 
-    n = max(1, len(returns))
     summary = {
         "episodes": len(returns),
         "legal_rate": float(np.mean(legals)),

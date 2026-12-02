@@ -83,11 +83,9 @@ class MockArm:
         home6,
         *,
         init_offset_rad=(0.02, -0.02, 0.02, -0.02, 0.0, 0.0),
-        tau_s: float = 0.05,
-        dt_s: float = 0.05,
         quantize: bool = False,
     ) -> None:
-        self._cal, self._tau_s, self._dt_s, self._quantize = cal, float(tau_s), float(dt_s), bool(quantize)
+        self._cal, self._quantize = cal, bool(quantize)
         self.is_calibrated = True
         self.calibration_fpath = Path("fake_aligned_follower.json")
         self.config = SimpleNamespace(
@@ -95,9 +93,9 @@ class MockArm:
             max_relative_target=dict(run_real.MAX_RELATIVE_TARGET), disable_torque_on_disconnect=True,
         )
         self.calibration = {
-            j: SimpleNamespace(id=i + 1, drive_mode=jc.drive_mode, homing_offset=jc.homing_offset,
+            j: SimpleNamespace(drive_mode=jc.drive_mode, homing_offset=jc.homing_offset,
                                range_min=jc.range_min, range_max=jc.range_max)
-            for i, (j, jc) in enumerate(cal.joints.items())
+            for j, jc in cal.joints.items()
         }
         q0 = {j: float(home6[j]) + float(off) for j, off in zip(ALL_JOINTS, init_offset_rad)}
         hw0 = mjcf_to_hw(q0, cal)
@@ -151,7 +149,7 @@ class MockArm:
 
     def send_action(self, action) -> dict[str, float]:
         caps = self.config.max_relative_target
-        alpha = 1.0 - np.exp(-self._dt_s / self._tau_s) if self._tau_s > 0.0 else 1.0
+        alpha = 1.0 - np.exp(-1.0)  # dt = tau = 0.05 s
         obs_now = self._current_obs()
         sent: dict[str, float] = {}
         for j in ALL_JOINTS:

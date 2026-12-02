@@ -30,7 +30,6 @@ class ScorerConfig:
     staging_clearance_m: float = 0.055
     foul_line_x: float = 0.44
     release_line_x: float = 0.44
-    rack_x_nom: float = 0.62
     min_push_disp_m: float = 0.025
     min_launch_speed_mps: float = 0.25
     target_launch_speed_mps: float = 0.95
@@ -145,7 +144,6 @@ class DeliveryScorer:
         self._min_ball_head_pin_dist = float("inf")
         self._phi_prev = 0.0
         self._ep_shaping_reward = self._ep_contact_reward = self._ep_cost_reward = 0.0
-        self._terminated = False
         if paddle_init_pos is not None:
             self._phi_prev = self.compute_potential(paddle_init_pos)
 
@@ -288,7 +286,7 @@ class DeliveryScorer:
             else:
                 self.phase = DeliveryPhase.RELEASED
 
-    def step_control_reward(self, paddle_pos, action, prev_action, terminated: bool) -> float:
+    def step_control_reward(self, paddle_pos, action, prev_action) -> float:
         phi_next = self.compute_potential(paddle_pos)
         delta = np.asarray(action) - np.asarray(prev_action)
         reward = self.config.gamma * phi_next - self._phi_prev
@@ -299,7 +297,6 @@ class DeliveryScorer:
                 self._ep_contact_reward += float(self.config.r_first_contact)
             self._contact_bonus_pending = False
         self._phi_prev = phi_next
-        self._terminated |= terminated
         jerk_cost = self.config.w_action_jerk * np.sum(delta**2)
         self._ep_cost_reward += float(-self.config.w_step_penalty - jerk_cost)
         return float(reward - self.config.w_step_penalty - jerk_cost)
@@ -326,7 +323,6 @@ class DeliveryScorer:
     def finalize_episode(self, final_snap: SubstepSnapshot, unresolved_motion: bool) -> EpisodeOutcome:
         if self._latest_t is None or final_snap.t > self._latest_t:
             self.update_substep(final_snap)
-        self._terminated = True
         cfg = self.config
         legal = self.phase == DeliveryPhase.RELEASED
         credited = full = off_table = wobble = 0
