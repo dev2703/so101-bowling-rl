@@ -159,7 +159,9 @@ else:
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "uv"], check=True)
     uv_cmd = [sys.executable, "-m", "uv"]
 
-has_gpu = subprocess.run(["nvidia-smi"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+has_gpu = bool(shutil.which("nvidia-smi")) and (
+    subprocess.run(["nvidia-smi"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+)
 env = os.environ.copy()
 env.setdefault("MUJOCO_GL", "egl" if has_gpu else "osmesa")
 env["PYTHONUNBUFFERED"] = "1"
