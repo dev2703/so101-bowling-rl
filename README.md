@@ -59,7 +59,7 @@ uv run python scripts/run_real.py replay --checkpoint checkpoints/ppo_best.pt \
 
 # 3. Tandem: closed-loop policy in a sim twin kept in sync with the real arm
 uv run python scripts/run_real.py tandem --checkpoint checkpoints/ppo_best.pt \
-  --live --port /user/tty.usbmodemXXXX --joint-signs 1,1,1,1,1
+  --live --port /dev/tty.usbmodemXXXX --joint-signs 1,1,1,1,1
 ```
 
 `--joint-signs` (5 comma-separated ±1 values) is required for live `replay`/`tandem`; determine them in `shadow` first. `--robot-id` selects the LeRobot calibration (default `aligned_follower`).
