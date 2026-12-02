@@ -24,7 +24,7 @@ from so101_bowling.config import (
     hw_to_mjcf, intersect_joint_limits, load_calibration, load_config, mjcf_to_hw,
 )
 from so101_bowling.env import SO101BowlingEnv
-from so101_bowling.policy import load_actor
+from so101_bowling.policy import Actor, load_actor
 from so101_bowling.scorer import DeliveryPhase
 
 # Bare joint keys + floats required by lerobot ensure_safe_goal_position().
@@ -42,6 +42,16 @@ class SafetyFault(RuntimeError):
 
 class SafeExitRequested(Exception):
     """First SIGINT triggers a safe ramp home."""
+
+
+def _q6_vec(q6: Mapping[str, float]) -> np.ndarray:
+    return np.array([float(q6[j]) for j in ALL_JOINTS], dtype=np.float64)
+
+
+def _hold_present(robot: Any) -> dict[str, float]:
+    obs = robot.get_observation()
+    robot.send_action({f"{j}.pos": float(obs[f"{j}.pos"]) for j in ALL_JOINTS})
+    return obs
 
 
 def home_q6(cfg: WorkspaceConfig, limits: Mapping[str, tuple[float, float]], cal: CalibrationMap) -> dict[str, float]:
@@ -160,7 +170,8 @@ def verify_calibration(robot: Any, cal: CalibrationMap) -> None:
                     bad.append(f"{name}.{attr}: robot={got} != yaml={exp}")
     if bad:
         fpath = getattr(robot, "calibration_fpath", None)
-        raise SafetyFault(f"Calibration mismatch{f' ({fpath})' if fpath else ''} vs so101_calibration.yaml:\n  " + "\n  ".join(bad))
+        suffix = f" ({fpath})" if fpath else ""
+        raise SafetyFault(f"Calibration mismatch{suffix} vs so101_calibration.yaml:\n  " + "\n  ".join(bad))
 
 
 class SafetyGuard:
@@ -181,13 +192,15 @@ class SafetyGuard:
         self._dist_c, self._dist_h = dist_ab[:, 0].copy(), dist_ab[:, 1].copy()
 
     def fk_bounds(self, q6: Mapping[str, float]) -> tuple[float, float, np.ndarray]:
-        self._data.qpos[self._qpos_addrs] = [float(q6[j]) for j in ALL_JOINTS]
+        self._data.qpos[self._qpos_addrs] = _q6_vec(q6)
         mujoco.mj_kinematics(self._model, self._data)
         paddle = self._data.site_xpos[self._ids.gripper_site_id].copy()
         xr = self._data.geom_xmat[self._arm, :3]
-        max_x = max(float((self._data.geom_xpos[self._arm, 0] + np.sum(xr * self._arm_c + np.abs(xr) * self._arm_h, axis=1)).max()), float(paddle[0]))
+        arm_x = self._data.geom_xpos[self._arm, 0] + np.sum(xr * self._arm_c + np.abs(xr) * self._arm_h, axis=1)
+        max_x = max(float(arm_x.max()), float(paddle[0]))
         zr = self._data.geom_xmat[self._dist, 6:9]
-        min_z = min(float((self._data.geom_xpos[self._dist, 2] + np.sum(zr * self._dist_c - np.abs(zr) * self._dist_h, axis=1)).min()), float(paddle[2]))
+        dist_z = self._data.geom_xpos[self._dist, 2] + np.sum(zr * self._dist_c - np.abs(zr) * self._dist_h, axis=1)
+        min_z = min(float(dist_z.min()), float(paddle[2]))
         return min_z, max_x, paddle
 
     def check_pose(self, q6: Mapping[str, float], *, label: str, limit_slack: float = 0.0) -> None:
@@ -199,7 +212,9 @@ class SafetyGuard:
                 raise SafetyFault(f"[{label}] Non-finite angle for {j}: {v!r}")
             lo, hi = self.limits[j]
             if v < lo - limit_slack or v > hi + limit_slack:
-                raise SafetyFault(f"[{label}] Joint {j}={v:.4f} rad outside limits [{lo - limit_slack:.4f}, {hi + limit_slack:.4f}]")
+                raise SafetyFault(
+                    f"[{label}] Joint {j}={v:.4f} rad outside limits [{lo - limit_slack:.4f}, {hi + limit_slack:.4f}]"
+                )
         min_z, max_x, _ = self.fk_bounds(q6)
         if min_z < self.z_floor:
             raise SafetyFault(f"[{label}] Distal arm z_min={min_z:.4f}m below floor limit {self.z_floor:.4f}m")
@@ -214,7 +229,10 @@ class SafetyGuard:
             wj = max(ALL_JOINTS, key=lambda j: abs(float(target6[j]) - float(q_meas6[j])))
             err = abs(float(target6[wj]) - float(q_meas6[wj]))
             if err > self.max_tracking_err:
-                raise SafetyFault(f"Tracking divergence / stall / collision on {wj}: |target - q_meas|={err:.4f} > {self.max_tracking_err:.4f} rad")
+                raise SafetyFault(
+                    f"Tracking divergence / stall / collision on {wj}: "
+                    f"|target - q_meas|={err:.4f} > {self.max_tracking_err:.4f} rad"
+                )
 
 
 class Runner:
@@ -224,7 +242,8 @@ class Runner:
                  signs: Mapping[str, float] | None = None, dt_s: float = 0.05, live: bool = False,
                  clock: Callable[[], float] = time.perf_counter) -> None:
         self.robot, self.cal, self.guard = robot, cal, guard
-        self.home6, self.signs, self.dt_s, self._live = {j: float(home6[j]) for j in ALL_JOINTS}, signs, float(dt_s), bool(live)
+        self.home6 = {j: float(home6[j]) for j in ALL_JOINTS}
+        self.signs, self.dt_s, self._live = signs, float(dt_s), bool(live)
         self.clock = clock
         self.sleep_fn = time.sleep if live else (lambda _s: None)
         self.q_meas: dict[str, float] | None = None
@@ -263,7 +282,8 @@ class Runner:
             def _enable_synced(motors: Any = None, num_retry: int = 0) -> None:
                 if not self.robot.is_calibrated:
                     raise SafetyFault("Robot EEPROM calibration != file; refusing to enable torque")
-                bus.sync_write("Goal_Position", bus.sync_read("Present_Position", motors, normalize=False, num_retry=2), normalize=False)
+                present = bus.sync_read("Present_Position", motors, normalize=False, num_retry=2)
+                bus.sync_write("Goal_Position", present, normalize=False)
                 orig_enable(motors, num_retry)
             bus.enable_torque = _enable_synced
         try:
@@ -274,8 +294,7 @@ class Runner:
         if not self.robot.is_calibrated:
             raise SafetyFault("Robot EEPROM is not calibrated; refusing interactive recalibration")
         try:
-            obs0 = self.robot.get_observation()
-            self.robot.send_action({f"{j}.pos": float(obs0[f"{j}.pos"]) for j in ALL_JOINTS})
+            obs0 = _hold_present(self.robot)
         except Exception as exc:
             raise SafetyFault(f"Failed initial position read/hold on connect: {exc}") from exc
         q0 = hw_to_mjcf(obs0, self.cal, self.signs)
@@ -328,8 +347,8 @@ class Runner:
         self.q_meas, self.last_target = q_new, {j: float(target6[j]) for j in ALL_JOINTS}
         if record:
             self.t.append(t_r1 - self._t0)
-            self.target_log.append(np.array([self.last_target[j] for j in ALL_JOINTS], dtype=np.float64))
-            self.q_real_log.append(np.array([q_new[j] for j in ALL_JOINTS], dtype=np.float64))
+            self.target_log.append(_q6_vec(self.last_target))
+            self.q_real_log.append(_q6_vec(q_new))
             self.send_ms.append(send_ms)
             self.read_ms.append((t_r1 - t_r0) * 1000.0)
             self.loop_ms.append((t_r1 - t_loop0) * 1000.0)
@@ -340,9 +359,9 @@ class Runner:
         if self.q_meas is None:
             raise SafetyFault("Cannot ramp before initial measurement")
         self.guard.check_pose(goal6, label="ramp_goal", limit_slack=0.0)
-        q0 = np.array([self.q_meas[j] for j in ALL_JOINTS], dtype=np.float64)
-        q1 = np.array([float(goal6[j]) for j in ALL_JOINTS], dtype=np.float64)
-        excess = max(0.0, max(max(self.guard.limits[j][0] - q0[i], q0[i] - self.guard.limits[j][1]) for i, j in enumerate(ALL_JOINTS)))
+        q0, q1 = _q6_vec(self.q_meas), _q6_vec(goal6)
+        lims = [self.guard.limits[j] for j in ALL_JOINTS]
+        excess = max(0.0, *(max(lo - v, v - hi) for v, (lo, hi) in zip(q0, lims)))
         dist = float(np.max(np.abs(q1 - q0)))
         n_steps = max(1, math.ceil(dist / (float(max_vel_rad_s) * self.dt_s))) if dist > 0.0 else 0
         wps: list[tuple[dict[str, float], float]] = []
@@ -377,15 +396,15 @@ class Runner:
             return
         if fault and self._motion_started:
             try:
-                obs = self.robot.get_observation()
-                self.robot.send_action({f"{j}.pos": float(obs[f"{j}.pos"]) for j in ALL_JOINTS})
+                _hold_present(self.robot)
             except Exception as exc:
                 print(f"WARNING: could not refresh present hold on fault: {exc}", file=sys.stderr, flush=True)
             print("WARNING: FAULT — arm still torqued — support it and power off", file=sys.stderr, flush=True)
-            try:
-                bus.disconnect(disable_torque=False)
-            except Exception as exc:
-                print(f"WARNING: disconnect after fault failed: {exc}", file=sys.stderr, flush=True)
+            if bus is not None:
+                try:
+                    bus.disconnect(disable_torque=False)
+                except Exception as exc:
+                    print(f"WARNING: disconnect after fault failed: {exc}", file=sys.stderr, flush=True)
         elif getattr(self.robot, "is_connected", True):
             self.robot.disconnect()
         elif bus is not None:
@@ -427,7 +446,7 @@ class Runner:
                     signal.signal(signal.SIGINT, prev)
 
 
-def load_validated_actor(ckpt_path: str | Path, env: SO101BowlingEnv) -> tuple[Any, np.ndarray, np.ndarray]:
+def load_validated_actor(ckpt_path: str | Path, env: SO101BowlingEnv) -> tuple[Actor, np.ndarray, np.ndarray]:
     """Load checkpoint; verify layout version, 37D/4D dims, and action params (warn if omitted)."""
     actor, obs_mean, obs_std = load_actor(ckpt_path)
     obs_dim, act_dim = int(env.observation_space["actor"].shape[0]), int(env.action_space.shape[0])
@@ -437,32 +456,31 @@ def load_validated_actor(ckpt_path: str | Path, env: SO101BowlingEnv) -> tuple[A
         raise ValueError(f"Checkpoint expects {actor.mean.out_features}D actions, but env expects {act_dim}D")
     ckpt_args = torch.load(Path(ckpt_path), map_location="cpu", weights_only=True).get("args", {})
     missing: list[str] = []
-    for key, env_val in (("max_action_rad", env.cfg.robot.max_action_rad), ("action_ema_alpha", env.cfg.robot.action_ema_alpha)):
+    checks = (("max_action_rad", env.cfg.robot.max_action_rad), ("action_ema_alpha", env.cfg.robot.action_ema_alpha))
+    for key, env_val in checks:
         val = ckpt_args.get(key) if isinstance(ckpt_args, Mapping) else None
         if val is None:
             missing.append(key)
         elif not math.isclose(float(val), float(env_val), rel_tol=1e-6, abs_tol=1e-6):
             raise ValueError(f"Checkpoint args[{key!r}]={val} != workspace config {env_val}")
     if missing:
-        print(f"WARNING: checkpoint args omit {missing}; verify workspace max_action_rad={env.cfg.robot.max_action_rad} "
-              f"and action_ema_alpha={env.cfg.robot.action_ema_alpha} match training.", file=sys.stderr, flush=True)
+        print(
+            f"WARNING: checkpoint args omit {missing}; verify workspace "
+            f"max_action_rad={env.cfg.robot.max_action_rad} "
+            f"and action_ema_alpha={env.cfg.robot.action_ema_alpha} match training.",
+            file=sys.stderr,
+            flush=True,
+        )
     return actor, obs_mean, obs_std
-
-
-def _policy_action(actor: Any, obs_mean: np.ndarray, obs_std: np.ndarray, actor_obs: np.ndarray) -> np.ndarray:
-    norm = np.clip((actor_obs - obs_mean) / obs_std, -10.0, 10.0).astype(np.float32)
-    with torch.no_grad():
-        raw = actor.dist(torch.from_numpy(norm).unsqueeze(0)).mean
-    return np.clip(raw.squeeze(0).numpy(), -1.0, 1.0)
 
 
 class TwinEnv(SO101BowlingEnv):
     """Sim twin: arm kinematically slaved to physical arm; ball/pins remain physical."""
 
-    def __init__(self, exchange: Callable[[np.ndarray], np.ndarray], **kw: Any) -> None:
+    def __init__(self, exchange: Callable[[np.ndarray], np.ndarray] | None = None, **kw: Any) -> None:
         kw["dr"] = False
         super().__init__(**kw)
-        self._exchange, self._sub, self._q0, self._q1 = exchange, 0, None, None
+        self.exchange, self._sub, self._q0, self._q1 = exchange, 0, None, None
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         self._sub, self._q0, self._q1 = 0, None, None
@@ -478,29 +496,37 @@ class TwinEnv(SO101BowlingEnv):
         if self._sub < self.substeps:
             qa, va = self.ids.active_qpos_addrs, self.ids.active_qvel_addrs
             if self._sub == 0:
+                assert self.exchange is not None
                 self._q0 = self.data.qpos[qa].copy()
-                self._q1 = np.asarray(self._exchange(self._cmd_target.copy()), dtype=np.float64)
+                self._q1 = np.asarray(self.exchange(self._cmd_target.copy()), dtype=np.float64)
             s0, s1 = self._sub / self.substeps, (self._sub + 1) / self.substeps
             self.data.qpos[qa] = self._q0 + s0 * (self._q1 - self._q0)
             self.data.qvel[va] = (self._q1 - self._q0) / self._control_dt
             self.data.ctrl[self.ids.active_actuator_ids] = self._q0 + s1 * (self._q1 - self._q0)
         self._sub += 1
         snap = super()._advance()
-        if self._sub <= self.substeps and (self._sub == self.substeps or self.scorer.phase == DeliveryPhase.INVALID) and self._q1 is not None:
+        end_of_step = self._sub == self.substeps or self.scorer.phase == DeliveryPhase.INVALID
+        if self._sub <= self.substeps and end_of_step and self._q1 is not None:
             self.data.qpos[self.ids.active_qpos_addrs] = self._q1
         return snap
 
 
 def _make_arm(args: argparse.Namespace, cal: CalibrationMap, home6: Mapping[str, float],
               signs: Mapping[str, float] | None, dt_s: float) -> Any:
-    return make_robot(args.port, args.robot_id) if args.live else _DryRunArm(cal, home6, signs=signs, tau_s=args.fake_tau_s, dt_s=dt_s)
+    if args.live:
+        return make_robot(args.port, args.robot_id)
+    return _DryRunArm(cal, home6, signs=signs, tau_s=args.fake_tau_s, dt_s=dt_s)
 
 
-def _setup(args: argparse.Namespace) -> tuple[WorkspaceConfig, CalibrationMap, SO101BowlingEnv, SafetyGuard, dict[str, float]]:
+def _setup(
+    args: argparse.Namespace,
+) -> tuple[WorkspaceConfig, CalibrationMap, SO101BowlingEnv, SafetyGuard, dict[str, float]]:
     cfg, cal = load_config(), load_calibration()
     limits = intersect_joint_limits(cal)
     env = SO101BowlingEnv(cfg=cfg, cal=cal, dr=False)
-    guard = SafetyGuard(env.model, env.ids, limits, z_floor=cfg.table.pad_thickness + 0.015, x_max=cfg.delivery.foul_line_x)
+    guard = SafetyGuard(
+        env.model, env.ids, limits, z_floor=cfg.table.pad_thickness + 0.015, x_max=cfg.delivery.foul_line_x
+    )
     Path(args.out_dir).mkdir(parents=True, exist_ok=True)
     return cfg, cal, env, guard, home_q6(cfg, limits, cal)
 
@@ -530,12 +556,14 @@ def _run_and_save(prefix: str, args: argparse.Namespace, cal: CalibrationMap, gu
     return 130 if runner.interrupted else 0
 
 
-def _rollout_nominal(env: SO101BowlingEnv, guard: SafetyGuard, home6: Mapping[str, float],
-                     actor: Any, obs_mean: np.ndarray, obs_std: np.ndarray, seed: int) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray], dict[str, Any]]:
+def _rollout_nominal(
+    env: SO101BowlingEnv, guard: SafetyGuard, home6: Mapping[str, float],
+    actor: Actor, obs_mean: np.ndarray, obs_std: np.ndarray, seed: int,
+) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray], dict[str, Any]]:
     obs, _ = env.reset(seed=seed)
     done, info, targets, qpos_list, paddles = False, {}, [], [], []
     while not done:
-        obs, _r, term, trunc, info = env.step(_policy_action(actor, obs_mean, obs_std, obs["actor"]))
+        obs, _r, term, trunc, info = env.step(actor.act(obs["actor"], obs_mean, obs_std))
         targets.append(env._cmd_target.copy())
         qpos_list.append(env.data.qpos[env.ids.active_qpos_addrs].copy())
         paddles.append(env.data.site_xpos[env.ids.gripper_site_id].copy())
@@ -548,9 +576,10 @@ def _rollout_nominal(env: SO101BowlingEnv, guard: SafetyGuard, home6: Mapping[st
 def run_shadow(args: argparse.Namespace, signs: Mapping[str, float] | None) -> int:
     _cfg, cal, env, guard, home6 = _setup(args)
     env.reset(seed=0)
-    raw_sched = [(j, d, n, lbl) for j in ACTIVE_JOINTS for d, n, lbl in (
-        (0.0, 20, f"{j} home"), (+0.15, 30, f"{j} +0.15"), (0.0, 30, f"{j} home"), (-0.15, 30, f"{j} -0.15"), (0.0, 30, f"{j} home"),
-    )]
+    steps_per_joint = (
+        (0.0, 20, "home"), (+0.15, 30, "+0.15"), (0.0, 30, "home"), (-0.15, 30, "-0.15"), (0.0, 30, "home")
+    )
+    raw_sched = [(j, d, n, f"{j} {sfx}") for j in ACTIVE_JOINTS for d, n, sfx in steps_per_joint]
     sched, rem = [], args.max_ticks
     for j, d, n, lbl in raw_sched:
         take = n if rem is None else min(max(0, rem), n)
@@ -562,8 +591,11 @@ def run_shadow(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
         if rem is not None:
             rem -= take
     min_z, _mx, home_paddle = guard.fk_bounds(home6)
-    print(f"[shadow] Home FK paddle=({home_paddle[0]:.3f}, {home_paddle[1]:+.3f}, {home_paddle[2]:.3f})m z_min={min_z:.3f}m "
-          "— ruler-check against real arm (shoulder_lift ~6.7 deg midpoint vs half-turn)", flush=True)
+    print(
+        f"[shadow] Home FK paddle=({home_paddle[0]:.3f}, {home_paddle[1]:+.3f}, {home_paddle[2]:.3f})m "
+        f"z_min={min_z:.3f}m — ruler-check against real arm (shoulder_lift ~6.7 deg midpoint vs half-turn)",
+        flush=True,
+    )
     q_sim, recs = [], []
 
     def _run(r: Runner) -> None:
@@ -571,7 +603,10 @@ def run_shadow(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
         for j, d, n, lbl, t6 in sched:
             if d != 0.0:
                 dp = (guard.fk_bounds(t6)[2] - home_paddle) * 100.0
-                print(f"[shadow] {lbl} -> expected paddle dx={dp[0]:+.1f}cm dy={dp[1]:+.1f}cm dz={dp[2]:+.1f}cm", flush=True)
+                print(
+                    f"[shadow] {lbl} -> expected paddle dx={dp[0]:+.1f}cm dy={dp[1]:+.1f}cm dz={dp[2]:+.1f}cm",
+                    flush=True,
+                )
             j_idx = ACTIVE_JOINTS.index(j)
             q0_r, q0_s, s0 = float(r.q_meas[j]), float(env.data.qpos[env.ids.active_qpos_addrs[j_idx]]), cur
             for _ in range(n):
@@ -585,19 +620,33 @@ def run_shadow(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
 
     def _fin(r: Runner, arrs: dict[str, np.ndarray]) -> dict[str, Any]:
         qs = np.asarray(q_sim, dtype=np.float64) if q_sim else np.zeros((0, 4), dtype=np.float64)
-        print(f"[shadow] Real P/I/D=({r.robot.config.position_p_coefficient},{r.robot.config.position_i_coefficient},{r.robot.config.position_d_coefficient}) "
-              f"Sim kp={np.round(env.model.actuator_gainprm[env.ids.active_actuator_ids, 0], 2).tolist()}", flush=True)
+        cfg_r = r.robot.config
+        pid = (cfg_r.position_p_coefficient, cfg_r.position_i_coefficient, cfg_r.position_d_coefficient)
+        kp_sim = np.round(env.model.actuator_gainprm[env.ids.active_actuator_ids, 0], 2).tolist()
+        print(f"[shadow] Real P/I/D={pid} Sim kp={kp_sim}", flush=True)
         for lbl, ji, s0, e0, q0r, q0s in recs:
             t_seg, r_seg, s_seg = arrs["target"][s0:e0, ji], arrs["q_real"][s0:e0, ji], qs[s0:e0, ji]
+
             def _m(a: np.ndarray, q0: float) -> tuple[str, str, float]:
                 dead = next((str(i) for i, v in enumerate(a) if abs(v - q0) > 0.01), "n/a")
                 tail = min(10, len(a))
                 span = float(np.mean(a[-tail:])) - q0
-                t90 = next((f"{i * env._control_dt:.2f}s" for i, v in enumerate(a) if abs(span) > 0.02 and (v - q0) / span >= 0.9), "n/a")
+                t90 = "n/a"
+                if abs(span) > 0.02:
+                    t90 = next(
+                        (f"{i * env._control_dt:.2f}s" for i, v in enumerate(a) if (v - q0) / span >= 0.9),
+                        "n/a",
+                    )
                 return dead, t90, float(np.mean(t_seg[-tail:] - a[-tail:]))
+
             rd, rt, rss = _m(r_seg, q0r)
             sd, st, sss = _m(s_seg, q0s)
-            print(f"  {lbl:18s} | dead r={rd} s={sd} | t90 r={rt} s={st} | ss r={rss:+.4f} s={sss:+.4f} | rms={np.sqrt(np.mean((t_seg - r_seg)**2)):.4f}", flush=True)
+            rms = np.sqrt(np.mean((t_seg - r_seg) ** 2))
+            print(
+                f"  {lbl:18s} | dead r={rd} s={sd} | t90 r={rt} s={st} "
+                f"| ss r={rss:+.4f} s={sss:+.4f} | rms={rms:.4f}",
+                flush=True,
+            )
         return {"q_sim": qs}
 
     return _run_and_save("shadow", args, cal, guard, home6, signs, env._control_dt, _run, _fin)
@@ -607,10 +656,14 @@ def run_replay(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
     _cfg, cal, env, guard, home6 = _setup(args)
     actor, obs_mean, obs_std = load_validated_actor(args.checkpoint, env)
     t_list, q_list, p_list, info = _rollout_nominal(env, guard, home6, actor, obs_mean, obs_std, args.seed)
-    legal, pins, strike = bool(info.get("legal_delivery")), int(info.get("credited_pins", 0)), bool(info.get("legal_strike"))
-    reason = str(info.get("end_reason", "unknown"))
+    legal, pins = bool(info.get("legal_delivery")), int(info.get("credited_pins", 0))
+    strike, reason = bool(info.get("legal_strike")), str(info.get("end_reason", "unknown"))
     if not strike and not args.allow_non_strike:
-        print(f"Error: Replay rollout did not score a legal strike (legal={int(legal)} pins={pins} reason={reason}); pass --allow-non-strike", file=sys.stderr)
+        print(
+            f"Error: Replay rollout did not score a legal strike "
+            f"(legal={int(legal)} pins={pins} reason={reason}); pass --allow-non-strike",
+            file=sys.stderr,
+        )
         raise SystemExit(2)
     lim = len(t_list) if args.max_ticks is None else max(0, int(args.max_ticks))
     truncated = lim < len(t_list)
@@ -620,35 +673,54 @@ def run_replay(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
     if args.live:
         print("[replay] Ensure signs and home ruler-check were confirmed via shadow.", flush=True)
 
+    def _run(r: Runner) -> None:
+        for q6 in seq:
+            r.tick(q6, enforce_sigint=True, record=True)
+
     def _fin(_r: Runner, arrs: dict[str, np.ndarray]) -> dict[str, Any]:
-        print(f"[replay] Sim rollout: steps={len(seq)} legal={int(legal)} pins={pins} strike={int(strike)} reason={reason}", flush=True)
+        print(
+            f"[replay] Sim rollout: steps={len(seq)} legal={int(legal)} "
+            f"pins={pins} strike={int(strike)} reason={reason}",
+            flush=True,
+        )
         n = len(arrs["t"])
         if n > 0 and len(q_sim) >= n:
             rms = np.sqrt(np.mean((arrs["q_real"][:n, :4] - q_sim[:n]) ** 2, axis=0))
-            gap = max(float(np.linalg.norm(guard.fk_bounds({j: float(arrs["q_real"][k, i]) for i, j in enumerate(ALL_JOINTS)})[2] - p_sim[k])) for k in range(n))
-            print(f"[replay] Real vs sim RMS (rad): {np.round(rms, 4).tolist()} | max FK paddle gap: {gap * 100:.2f} cm", flush=True)
-        return {"q_sim": q_sim, "paddle_sim": p_sim, "legal_strike": np.bool_(strike), "credited_pins": np.int64(pins), "truncated": np.bool_(truncated)}
+            gap = max(
+                float(np.linalg.norm(guard.fk_bounds(dict(zip(ALL_JOINTS, arrs["q_real"][k].tolist())))[2] - p_sim[k]))
+                for k in range(n)
+            )
+            print(
+                f"[replay] Real vs sim RMS (rad): {np.round(rms, 4).tolist()} "
+                f"| max FK paddle gap: {gap * 100:.2f} cm",
+                flush=True,
+            )
+        return {
+            "q_sim": q_sim,
+            "paddle_sim": p_sim,
+            "legal_strike": np.bool_(strike),
+            "credited_pins": np.int64(pins),
+            "truncated": np.bool_(truncated),
+        }
 
-    return _run_and_save("replay", args, cal, guard, home6, signs, env._control_dt,
-                         lambda r: [r.tick(q6, enforce_sigint=True, record=True) for q6 in seq], _fin, settle_ticks=20)
+    return _run_and_save("replay", args, cal, guard, home6, signs, env._control_dt, _run, _fin, settle_ticks=20)
 
 
 def run_tandem(args: argparse.Namespace, signs: Mapping[str, float] | None) -> int:
     cfg, cal, env, guard, home6 = _setup(args)
     actor, obs_mean, obs_std = load_validated_actor(args.checkpoint, env)
     _rollout_nominal(env, guard, home6, actor, obs_mean, obs_std, args.seed)
-    slot: list[Callable[[np.ndarray], np.ndarray] | None] = [None]
-    twin = TwinEnv(exchange=lambda t4: slot[0](t4), cfg=cfg, cal=cal)  # type: ignore[misc]
+    twin = TwinEnv(cfg=cfg, cal=cal)
     obs_cur, _ = twin.reset(seed=args.seed)
     if args.live:
         print("[tandem] Ensure signs and home ruler-check were confirmed via shadow.", flush=True)
     obs_hist, qd_hist, state = [], [], {"steps": 0, "info": {}}
 
     def _run(r: Runner) -> None:
-        slot[0] = lambda t4: active_from_q6(r.tick(q6_from_active(t4, home6), enforce_sigint=True, record=True))
+        twin.exchange = lambda t4: active_from_q6(r.tick(q6_from_active(t4, home6), enforce_sigint=True, record=True))
         obs, done = obs_cur, False
         while not done and (args.max_ticks is None or state["steps"] < int(args.max_ticks)):
-            obs, _rew, term, trunc, state["info"] = twin.step(_policy_action(actor, obs_mean, obs_std, obs["actor"]))
+            obs, _rew, term, trunc, state["info"] = twin.step(actor.act(obs["actor"], obs_mean, obs_std))
             obs_hist.append(obs["actor"].copy())
             qd_hist.append(obs["actor"][4:8].copy())
             state["steps"] += 1
@@ -656,15 +728,24 @@ def run_tandem(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
 
     def _fin(_r: Runner, arrs: dict[str, np.ndarray]) -> dict[str, Any]:
         info = state["info"]
-        legal, pins, strike = bool(info.get("legal_delivery")), int(info.get("credited_pins", 0)), bool(info.get("legal_strike"))
-        print(f"[tandem] Episode: steps={state['steps']} legal={int(legal)} pins={pins} strike={int(strike)} reason={info.get('end_reason', 'incomplete')}", flush=True)
+        legal, pins = bool(info.get("legal_delivery")), int(info.get("credited_pins", 0))
+        strike, reason = bool(info.get("legal_strike")), info.get("end_reason", "incomplete")
+        print(
+            f"[tandem] Episode: steps={state['steps']} legal={int(legal)} "
+            f"pins={pins} strike={int(strike)} reason={reason}",
+            flush=True,
+        )
         if len(arrs["t"]) > 0:
-            print(f"[tandem] Command vs real RMS (rad): {np.round(np.sqrt(np.mean((arrs['target'][:, :4] - arrs['q_real'][:, :4]) ** 2, axis=0)), 4).tolist()}", flush=True)
+            rms = np.round(np.sqrt(np.mean((arrs["target"][:, :4] - arrs["q_real"][:, :4]) ** 2, axis=0)), 4)
+            print(f"[tandem] Command vs real RMS (rad): {rms.tolist()}", flush=True)
         obs_dim = int(env.observation_space["actor"].shape[0])
         return {
-            "obs_actor": np.asarray(obs_hist, dtype=np.float32) if obs_hist else np.zeros((0, obs_dim), dtype=np.float32),
+            "obs_actor": (
+                np.asarray(obs_hist, dtype=np.float32) if obs_hist else np.zeros((0, obs_dim), dtype=np.float32)
+            ),
             "qd": np.asarray(qd_hist, dtype=np.float32) if qd_hist else np.zeros((0, 4), dtype=np.float32),
-            "legal_strike": np.bool_(strike), "credited_pins": np.int64(pins),
+            "legal_strike": np.bool_(strike),
+            "credited_pins": np.int64(pins),
         }
 
     return _run_and_save("tandem", args, cal, guard, home6, signs, env._control_dt, _run, _fin, settle_ticks=20)
@@ -681,7 +762,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         sp.add_argument("--port", type=str, default=None, help="Serial port for live SO-101 servos.")
         sp.add_argument("--robot-id", type=str, default=DEFAULT_ROBOT_ID, help="lerobot calibration id.")
         sp.add_argument("--joint-signs", type=str, default=None, help="5 comma-separated +-1 signs for arm joints.")
-        sp.add_argument("--fake-tau-s", type=float, default=0.05, help="Lag tau (s) for dry-run arm (match shadow t90/2.3).")
+        sp.add_argument(
+            "--fake-tau-s", type=float, default=0.05, help="Lag tau (s) for dry-run arm (match shadow t90/2.3)."
+        )
         sp.add_argument("--max-ticks", type=int, default=None, help="Limit number of run ticks.")
         sp.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Directory for saved telemetry .npz.")
         if mode in ("replay", "tandem"):
@@ -698,7 +781,10 @@ def main(argv: list[str] | None = None) -> int:
         print("Error: --port is required when --live is set.", file=sys.stderr)
         raise SystemExit(2)
     if args.live and args.mode in ("replay", "tandem") and not args.joint_signs:
-        print(f"Error: --joint-signs is required for --live {args.mode} after confirming signs in shadow.", file=sys.stderr)
+        print(
+            f"Error: --joint-signs is required for --live {args.mode} after confirming signs in shadow.",
+            file=sys.stderr,
+        )
         raise SystemExit(2)
     try:
         signs = parse_joint_signs(args.joint_signs)
