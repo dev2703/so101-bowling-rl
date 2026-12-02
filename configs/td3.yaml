@@ -1,0 +1,31 @@
+# Asymmetric TD3 hyperparameters (actor: deployable obs, critics: privileged obs)
+# utd = gradient updates per collected environment transition (utd * num_envs per vector step).
+# policy_delay counts critic updates between actor / target-network updates.
+
+total_steps: 400000
+num_envs: 8
+buffer_size: 300000
+learning_starts: 8000
+batch_size: 256
+utd: 1
+gamma: 0.99
+tau: 0.005
+actor_lr: 3.0e-4
+critic_lr: 3.0e-4
+policy_delay: 2
+target_noise: 0.2
+noise_clip: 0.5
+expl_noise: 0.15
+expl_noise_end: 0.03
+reward_scale: 1.0
+hidden: 256
+max_grad_norm: 1.0
+seed: 0
+out: checkpoints/td3.pt
+device: auto
+save_every: 50000
+eval_every: 25000
+eval_episodes: 50
+dr: true
+workspace_config: ""
+resume: ""

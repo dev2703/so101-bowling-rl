@@ -1,0 +1,29 @@
+# Asymmetric SAC hyperparameters (actor: deployable obs, critics: privileged obs)
+# utd = gradient updates per collected environment transition (utd * num_envs per vector step).
+
+total_steps: 400000
+num_envs: 8
+buffer_size: 300000
+learning_starts: 8000
+batch_size: 256
+utd: 1
+gamma: 0.99
+tau: 0.005
+actor_lr: 3.0e-4
+critic_lr: 3.0e-4
+alpha_lr: 3.0e-4
+auto_alpha: true
+init_alpha: 0.2
+target_entropy_scale: 1.0
+reward_scale: 1.0
+hidden: 256
+max_grad_norm: 1.0
+seed: 0
+out: checkpoints/sac.pt
+device: auto
+save_every: 50000
+eval_every: 25000
+eval_episodes: 50
+dr: true
+workspace_config: ""
+resume: ""
