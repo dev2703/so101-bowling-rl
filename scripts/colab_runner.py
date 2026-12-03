@@ -12,6 +12,7 @@ import tarfile
 from typing import Sequence
 
 COLAB_BIN = str(Path.home() / ".local" / "bin" / "colab")
+PROVISION_TIMEOUT_S = 180
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _BUNDLE_ITEMS = (
     "src",
@@ -56,16 +57,18 @@ def _build_new_cmd(colab_bin: str, cfg_path: Path, name: str, gpu: str, high_mem
     cmd = [*_colab_base_cmd(colab_bin, cfg_path), "new", "-s", name]
     if gpu != "none":
         cmd.extend(["--gpu", gpu])
-    if high_mem:
+    if high_mem and gpu != "L4":
         cmd.append("--high-mem")
     return cmd
 
 
 def _gpu_fallback_chain(gpu: str) -> list[str]:
+    if gpu == "G4":
+        return ["G4", "L4", "T4", "none"]
     if gpu == "L4":
-        return ["L4", "T4", "none"]
+        return ["L4", "G4", "T4", "none"]
     if gpu == "A100":
-        return ["A100", "T4", "none"]
+        return ["A100", "L4", "G4", "T4", "none"]
     if gpu == "T4":
         return ["T4", "none"]
     return ["none"]
@@ -324,7 +327,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
         for idx, cand_gpu in enumerate(chain):
             cand_cmd = _build_new_cmd(args.colab_bin, cfg_path, args.name, cand_gpu, args.high_mem)
             try:
-                _run_cmd(cand_cmd, timeout=60, check=True)
+                _run_cmd(cand_cmd, timeout=PROVISION_TIMEOUT_S, check=True)
                 provisioned = True
                 break
             except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
@@ -407,7 +410,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     p_launch = sub.add_parser("launch", help="Launch one isolated Colab training job.")
     p_launch.add_argument("--name", required=True, help="Session name.")
-    p_launch.add_argument("--gpu", choices=["L4", "T4", "A100", "none"], default="none")
+    p_launch.add_argument("--gpu", choices=["L4", "G4", "T4", "A100", "none"], default="none")
     p_launch.add_argument("--high-mem", action="store_true")
     p_launch.add_argument("--script", required=True, help="Repo-relative script path, e.g. scripts/train.py.")
     p_launch.add_argument("--args", default="", help="Quoted CLI arguments passed to --script.")

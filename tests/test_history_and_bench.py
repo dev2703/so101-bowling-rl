@@ -261,6 +261,12 @@ def test_colab_runner_bundle_and_dry_run(tmp_path: Path, capsys: pytest.CaptureF
     assert f"--config {cfg_dir / 'hist-run.json'}" in out
     assert "--timeout 0" in out
     assert "stop -s hist-run" in out
+    assert "new -s hist-run --gpu L4\n" in out
+    assert colab_runner._gpu_fallback_chain("G4") == ["G4", "L4", "T4", "none"]
+    assert colab_runner._gpu_fallback_chain("L4") == ["L4", "G4", "T4", "none"]
+    assert colab_runner._gpu_fallback_chain("A100") == ["A100", "L4", "G4", "T4", "none"]
+    assert "--high-mem" in colab_runner._build_new_cmd("colab", cfg_dir / "g4.json", "g4", "G4", True)
+    assert "--high-mem" not in colab_runner._build_new_cmd("colab", cfg_dir / "l4.json", "l4", "L4", True)
     assert (cfg_dir / "hist-run_bundle.tar.gz").exists()
     driver_text = (cfg_dir / "hist-run_remote.py").read_text(encoding="utf-8")
     assert "COLAB_JOB_OK" in driver_text
@@ -279,7 +285,7 @@ def test_colab_runner_gpu_fallback_and_always_stop(tmp_path: Path, monkeypatch: 
         cmd_list = list(cmd)
         calls.append((cmd_list, timeout))
         if "new" in cmd_list and "L4" in cmd_list:
-            raise subprocess.TimeoutExpired(cmd_list, timeout or 60)
+            raise subprocess.TimeoutExpired(cmd_list, timeout or colab_runner.PROVISION_TIMEOUT_S)
         if "download" in cmd_list and str(cmd_list[-2]).endswith("manifest.txt"):
             Path(cmd_list[-1]).parent.mkdir(parents=True, exist_ok=True)
             Path(cmd_list[-1]).write_text("/content/work/out/fb.log\n", encoding="utf-8")
@@ -305,8 +311,8 @@ def test_colab_runner_gpu_fallback_and_always_stop(tmp_path: Path, monkeypatch: 
 
     new_calls = [(c, t) for c, t in calls if "new" in c]
     assert len(new_calls) == 2
-    assert "L4" in new_calls[0][0] and new_calls[0][1] == 60
-    assert "T4" in new_calls[1][0] and new_calls[1][1] == 60
+    assert "L4" in new_calls[0][0] and new_calls[0][1] == 180
+    assert "G4" in new_calls[1][0] and new_calls[1][1] == 180
     stop_calls = [c for c, _ in calls if "stop" in c]
     assert len(stop_calls) >= 2
     assert (dl_dir / "fb.log").exists()
