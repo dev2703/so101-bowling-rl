@@ -9,6 +9,7 @@ Two observation layouts exist, chosen from the config alone (never from the DR f
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, replace
 import math
 
@@ -161,12 +162,14 @@ class SO101BowlingEnv(gym.Env):
         scorer_cfg: ScorerConfig | None = None,
         seed: int | None = None,
         dr: bool | None = None,
+        on_coast_step: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self.cfg = cfg if cfg is not None else load_config()
         self.cal = cal if cal is not None else load_calibration()
         self.dr_enabled = self.cfg.dr.enabled if dr is None else dr
         self._initial_seed = seed
+        self._on_coast_step = on_coast_step
         self._needs_reset = True
 
         alpha = self.cfg.robot.action_ema_alpha
@@ -860,9 +863,13 @@ class SO101BowlingEnv(gym.Env):
                 while not settled:
                     snap = self._advance()
                     coast_steps += 1
+                    if self._on_coast_step is not None and coast_steps % self.substeps == 0:
+                        self._on_coast_step()
                     settled, unresolved = self.scorer.is_coast_settled(
                         coast_steps * self.scorer.config.sim_dt
                     )
+                if self._on_coast_step is not None and coast_steps % self.substeps != 0:
+                    self._on_coast_step()
             outcome = self.scorer.finalize_episode(snap, unresolved)
             reward += outcome.total_terminal_reward
             info.update(

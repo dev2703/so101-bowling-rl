@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping
 from datetime import datetime
+import importlib.util
 import math
 from pathlib import Path
 import signal
@@ -24,13 +25,14 @@ from so101_bowling.config import (
     hw_to_mjcf, intersect_joint_limits, load_calibration, load_config, mjcf_to_hw,
 )
 from so101_bowling.env import SO101BowlingEnv
-from so101_bowling.policy import Actor, load_actor
+from so101_bowling.policy import load_any_actor
 from so101_bowling.scorer import DeliveryPhase
 
 # Bare joint keys + floats required by lerobot ensure_safe_goal_position().
+# 30 deg/tick clears measured 20 Hz STS3215 dynamic lag while policy actions stay EMA+clamped (0.15 rad).
 MAX_RELATIVE_TARGET: dict[str, float] = {
-    "shoulder_pan": 12.0, "shoulder_lift": 12.0, "elbow_flex": 12.0,
-    "wrist_flex": 12.0, "wrist_roll": 5.0, "gripper": 5.0,
+    "shoulder_pan": 30.0, "shoulder_lift": 30.0, "elbow_flex": 30.0,
+    "wrist_flex": 30.0, "wrist_roll": 5.0, "gripper": 5.0,
 }
 DEFAULT_ROBOT_ID = "aligned_follower"
 DEFAULT_OUT_DIR = Path("runs/real")
@@ -146,14 +148,18 @@ class _DryRunArm:
         self.bus.disconnect(disable_torque=self.config.disable_torque_on_disconnect)
 
 
-def make_robot(port: str, robot_id: str) -> Any:
+def make_robot(port: str, robot_id: str, *, servo_p: int = 16) -> Any:
     try:
         from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
     except ImportError as exc:
         print("Missing 'hardware' extra (lerobot). Install with: uv pip install -e '.[hardware]'", file=sys.stderr)
         raise SystemExit(2) from exc
     return SO101Follower(SO101FollowerConfig(
-        port=port, id=robot_id, use_degrees=True, max_relative_target=dict(MAX_RELATIVE_TARGET),
+        port=port,
+        id=robot_id,
+        use_degrees=True,
+        max_relative_target=dict(MAX_RELATIVE_TARGET),
+        position_p_coefficient=int(servo_p),
     ))
 
 
@@ -178,7 +184,7 @@ class SafetyGuard:
     """Joint-limit, tracking divergence, and isolated-MjData FK floor/foul-line guard."""
 
     def __init__(self, model: mujoco.MjModel, ids: SceneEntityIds, limits: Mapping[str, tuple[float, float]],
-                 *, z_floor: float, x_max: float, max_tracking_err: float = 0.35) -> None:
+                 *, z_floor: float, x_max: float, max_tracking_err: float = 0.60) -> None:
         self._model, self._data, self._ids = model, mujoco.MjData(model), ids
         self.limits, self.z_floor, self.x_max = dict(limits), float(z_floor), float(x_max)
         self.max_tracking_err = float(max_tracking_err)
@@ -240,11 +246,13 @@ class Runner:
 
     def __init__(self, robot: Any, cal: CalibrationMap, guard: SafetyGuard, home6: Mapping[str, float], *,
                  signs: Mapping[str, float] | None = None, dt_s: float = 0.05, live: bool = False,
-                 clock: Callable[[], float] = time.perf_counter) -> None:
+                 clock: Callable[[], float] = time.perf_counter,
+                 on_tick: Callable[[dict[str, float]], None] | None = None) -> None:
         self.robot, self.cal, self.guard = robot, cal, guard
         self.home6 = {j: float(home6[j]) for j in ALL_JOINTS}
         self.signs, self.dt_s, self._live = signs, float(dt_s), bool(live)
         self.clock = clock
+        self.on_tick = on_tick
         self.sleep_fn = time.sleep if live else (lambda _s: None)
         self.q_meas: dict[str, float] | None = None
         self.last_target = dict(self.home6)
@@ -301,7 +309,11 @@ class Runner:
         try:
             self.guard.check_pose(q0, label="initial", limit_slack=0.15)
         except SafetyFault as exc:
-            raise SafetyFault(f"{exc} — move the arm closer to home by hand") from exc
+            deg = {j: round(math.degrees(q0[j]), 1) for j in ALL_JOINTS}
+            raise SafetyFault(
+                f"{exc} (measured deg={deg}) — lift arm clear of table toward ready pose "
+                "(see README pose diagram) and move the arm closer to home by hand"
+            ) from exc
         self.q_meas, self.last_target = q0, dict(q0)
 
     def tick(self, target6: Mapping[str, float], *, enforce_sigint: bool = True,
@@ -352,6 +364,8 @@ class Runner:
             self.send_ms.append(send_ms)
             self.read_ms.append((t_r1 - t_r0) * 1000.0)
             self.loop_ms.append((t_r1 - t_loop0) * 1000.0)
+        if self.on_tick is not None:
+            self.on_tick(q_new)
         return q_new
 
     def ramp_to(self, goal6: Mapping[str, float], *, max_vel_rad_s: float = 0.5, settle_tol: float = 0.06,
@@ -446,14 +460,41 @@ class Runner:
                     signal.signal(signal.SIGINT, prev)
 
 
-def load_validated_actor(ckpt_path: str | Path, env: SO101BowlingEnv) -> tuple[Actor, np.ndarray, np.ndarray]:
-    """Load checkpoint; verify layout version, 37D/4D dims, and action params (warn if omitted)."""
-    actor, obs_mean, obs_std = load_actor(ckpt_path)
-    obs_dim, act_dim = int(env.observation_space["actor"].shape[0]), int(env.action_space.shape[0])
+def _wrap_history(env: Any, history_len: int) -> Any:
+    if history_len <= 1:
+        return env
+    try:
+        from scripts.train_ppo_history import ActorHistoryWrapper
+    except ImportError:
+        try:
+            from train_ppo_history import ActorHistoryWrapper
+        except ImportError:
+            mod_path = Path(__file__).resolve().parent / "train_ppo_history.py"
+            spec = importlib.util.spec_from_file_location("train_ppo_history", mod_path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Cannot load ActorHistoryWrapper from {mod_path}")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["train_ppo_history"] = mod
+            spec.loader.exec_module(mod)
+            ActorHistoryWrapper = mod.ActorHistoryWrapper
+    return ActorHistoryWrapper(env, history_len=history_len)
+
+
+def load_validated_actor(
+    ckpt_path: str | Path, env: SO101BowlingEnv
+) -> tuple[Any, np.ndarray, np.ndarray, dict[str, Any]]:
+    """Load PPO, PPO-History, SAC, or TD3 checkpoint; verify layout, dims, and action params."""
+    actor, obs_mean, obs_std, meta = load_any_actor(
+        ckpt_path, expected_layout_version=env.obs_layout_version
+    )
+    history_len = int(meta["history_len"])
+    obs_dim = int(env.observation_space["actor"].shape[0]) * history_len
+    act_dim = int(env.action_space.shape[0])
     if obs_mean.shape != (obs_dim,):
         raise ValueError(f"Checkpoint expects {obs_mean.shape[0]}D actor observations, but env returns {obs_dim}D")
-    if actor.mean.out_features != act_dim:
-        raise ValueError(f"Checkpoint expects {actor.mean.out_features}D actions, but env expects {act_dim}D")
+    out_dim = int(actor.mean.out_features if hasattr(actor, "mean") else actor.net[-2].out_features)
+    if out_dim != act_dim:
+        raise ValueError(f"Checkpoint expects {out_dim}D actions, but env expects {act_dim}D")
     ckpt_args = torch.load(Path(ckpt_path), map_location="cpu", weights_only=True).get("args", {})
     missing: list[str] = []
     checks = (("max_action_rad", env.cfg.robot.max_action_rad), ("action_ema_alpha", env.cfg.robot.action_ema_alpha))
@@ -471,7 +512,7 @@ def load_validated_actor(ckpt_path: str | Path, env: SO101BowlingEnv) -> tuple[A
             file=sys.stderr,
             flush=True,
         )
-    return actor, obs_mean, obs_std
+    return actor, obs_mean, obs_std, meta
 
 
 class TwinEnv(SO101BowlingEnv):
@@ -514,18 +555,25 @@ class TwinEnv(SO101BowlingEnv):
 def _make_arm(args: argparse.Namespace, cal: CalibrationMap, home6: Mapping[str, float],
               signs: Mapping[str, float] | None, dt_s: float) -> Any:
     if args.live:
-        return make_robot(args.port, args.robot_id)
+        return make_robot(args.port, args.robot_id, servo_p=int(getattr(args, "servo_p", 16)))
     return _DryRunArm(cal, home6, signs=signs, tau_s=args.fake_tau_s, dt_s=dt_s)
 
 
 def _setup(
     args: argparse.Namespace,
 ) -> tuple[WorkspaceConfig, CalibrationMap, SO101BowlingEnv, SafetyGuard, dict[str, float]]:
-    cfg, cal = load_config(), load_calibration()
+    ws_cfg_arg = getattr(args, "workspace_config", None)
+    max_track = float(getattr(args, "max_tracking_err", 0.60))
+    cfg, cal = load_config(ws_cfg_arg), load_calibration()
     limits = intersect_joint_limits(cal)
     env = SO101BowlingEnv(cfg=cfg, cal=cal, dr=False)
     guard = SafetyGuard(
-        env.model, env.ids, limits, z_floor=cfg.table.pad_thickness + 0.015, x_max=cfg.delivery.foul_line_x
+        env.model,
+        env.ids,
+        limits,
+        z_floor=cfg.table.pad_thickness + 0.015,
+        x_max=cfg.delivery.foul_line_x,
+        max_tracking_err=max_track,
     )
     Path(args.out_dir).mkdir(parents=True, exist_ok=True)
     return cfg, cal, env, guard, home_q6(cfg, limits, cal)
@@ -534,9 +582,9 @@ def _setup(
 def _run_and_save(prefix: str, args: argparse.Namespace, cal: CalibrationMap, guard: SafetyGuard,
                   home6: Mapping[str, float], signs: Mapping[str, float] | None, dt_s: float,
                   run_fn: Callable[[Runner], None], finalize: Callable[[Runner, dict[str, np.ndarray]], dict[str, Any]],
-                  *, settle_ticks: int = 0) -> int:
+                  *, settle_ticks: int = 0, on_tick: Callable[[dict[str, float]], None] | None = None) -> int:
     robot = _make_arm(args, cal, home6, signs, dt_s)
-    runner = Runner(robot, cal, guard, home6, signs=signs, dt_s=dt_s, live=args.live)
+    runner = Runner(robot, cal, guard, home6, signs=signs, dt_s=dt_s, live=args.live, on_tick=on_tick)
     faulted = False
     try:
         runner.run_session(run_fn, settle_ticks=settle_ticks)
@@ -558,12 +606,13 @@ def _run_and_save(prefix: str, args: argparse.Namespace, cal: CalibrationMap, gu
 
 def _rollout_nominal(
     env: SO101BowlingEnv, guard: SafetyGuard, home6: Mapping[str, float],
-    actor: Actor, obs_mean: np.ndarray, obs_std: np.ndarray, seed: int,
+    actor: Any, obs_mean: np.ndarray, obs_std: np.ndarray, seed: int, *, history_len: int = 1,
 ) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray], dict[str, Any]]:
-    obs, _ = env.reset(seed=seed)
+    roll_env = _wrap_history(env, history_len)
+    obs, _ = roll_env.reset(seed=seed)
     done, info, targets, qpos_list, paddles = False, {}, [], [], []
     while not done:
-        obs, _r, term, trunc, info = env.step(actor.act(obs["actor"], obs_mean, obs_std))
+        obs, _r, term, trunc, info = roll_env.step(actor.act(obs["actor"], obs_mean, obs_std, deterministic=True))
         targets.append(env._cmd_target.copy())
         qpos_list.append(env.data.qpos[env.ids.active_qpos_addrs].copy())
         paddles.append(env.data.site_xpos[env.ids.gripper_site_id].copy())
@@ -654,8 +703,10 @@ def run_shadow(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
 
 def run_replay(args: argparse.Namespace, signs: Mapping[str, float] | None) -> int:
     _cfg, cal, env, guard, home6 = _setup(args)
-    actor, obs_mean, obs_std = load_validated_actor(args.checkpoint, env)
-    t_list, q_list, p_list, info = _rollout_nominal(env, guard, home6, actor, obs_mean, obs_std, args.seed)
+    actor, obs_mean, obs_std, meta = load_validated_actor(args.checkpoint, env)
+    t_list, q_list, p_list, info = _rollout_nominal(
+        env, guard, home6, actor, obs_mean, obs_std, args.seed, history_len=int(meta["history_len"])
+    )
     legal, pins = bool(info.get("legal_delivery")), int(info.get("credited_pins", 0))
     strike, reason = bool(info.get("legal_strike")), str(info.get("end_reason", "unknown"))
     if not strike and not args.allow_non_strike:
@@ -708,23 +759,88 @@ def run_replay(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
 
 def run_tandem(args: argparse.Namespace, signs: Mapping[str, float] | None) -> int:
     cfg, cal, env, guard, home6 = _setup(args)
-    actor, obs_mean, obs_std = load_validated_actor(args.checkpoint, env)
-    _rollout_nominal(env, guard, home6, actor, obs_mean, obs_std, args.seed)
-    twin = TwinEnv(cfg=cfg, cal=cal)
-    obs_cur, _ = twin.reset(seed=args.seed)
+    actor, obs_mean, obs_std, meta = load_validated_actor(args.checkpoint, env)
+    history_len = int(meta["history_len"])
+    _rollout_nominal(env, guard, home6, actor, obs_mean, obs_std, args.seed, history_len=history_len)
+    viewer = None
+
+    def _sync_coast() -> None:
+        if viewer is not None and viewer.is_running():
+            viewer.sync()
+            time.sleep(env._control_dt)
+
+    twin = TwinEnv(cfg=cfg, cal=cal, on_coast_step=_sync_coast if args.gui else None)
+    wrapped_twin = _wrap_history(twin, history_len)
+    obs_cur, _ = wrapped_twin.reset(seed=args.seed)
     if args.live:
         print("[tandem] Ensure signs and home ruler-check were confirmed via shadow.", flush=True)
-    obs_hist, qd_hist, state = [], [], {"steps": 0, "info": {}}
+    base_obs_dim = int(twin.observation_space["actor"].shape[0])
+    wrapped_obs_dim = int(wrapped_twin.observation_space["actor"].shape[0])
+    obs_hist, qd_hist = [], []
+    state: dict[str, Any] = {"steps": 0, "info": {}, "in_step": False}
+    if args.gui:
+        import mujoco.viewer
+
+        viewer = mujoco.viewer.launch_passive(twin.model, twin.data)
+
+    def _on_tick(q_new: dict[str, float]) -> None:
+        if viewer is not None and viewer.is_running() and not state["in_step"]:
+            twin.data.qpos[twin.ids.all_joint_ids] = _q6_vec(q_new)
+            mujoco.mj_kinematics(twin.model, twin.data)
+            viewer.sync()
 
     def _run(r: Runner) -> None:
         twin.exchange = lambda t4: active_from_q6(r.tick(q6_from_active(t4, home6), enforce_sigint=True, record=True))
-        obs, done = obs_cur, False
-        while not done and (args.max_ticks is None or state["steps"] < int(args.max_ticks)):
-            obs, _rew, term, trunc, state["info"] = twin.step(actor.act(obs["actor"], obs_mean, obs_std))
-            obs_hist.append(obs["actor"].copy())
-            qd_hist.append(obs["actor"][4:8].copy())
-            state["steps"] += 1
-            done = bool(term or trunc)
+        n_eps = max(1, int(args.episodes))
+        ticks_rem = None if args.max_ticks is None else int(args.max_ticks)
+        for ep in range(n_eps):
+            if ep > 0:
+                r.ramp_to(home6, enforce_sigint=True)
+                delay_end = time.perf_counter() + max(0.0, float(args.reset_delay))
+                while time.perf_counter() < delay_end:
+                    if r.sigint_requested:
+                        raise SafeExitRequested("SIGINT requested")
+                    if viewer is not None and viewer.is_running():
+                        viewer.sync()
+                    time.sleep(min(0.05, max(0.0, delay_end - time.perf_counter())))
+                obs, _ = wrapped_twin.reset(seed=args.seed + ep)
+            else:
+                obs = obs_cur
+            if viewer is not None and viewer.is_running():
+                viewer.sync()
+            ep_steps, done, state["info"] = 0, False, {}
+            while not done and (ticks_rem is None or ticks_rem > 0):
+                if viewer is not None and not viewer.is_running():
+                    return
+                state["in_step"] = True
+                try:
+                    obs, _rew, term, trunc, info = wrapped_twin.step(
+                        actor.act(obs["actor"], obs_mean, obs_std, deterministic=True)
+                    )
+                finally:
+                    state["in_step"] = False
+                if info:
+                    state["info"] = info
+                obs_hist.append(obs["actor"].copy())
+                qd_hist.append(obs["actor"][-base_obs_dim + 4 : -base_obs_dim + 8].copy())
+                state["steps"] += 1
+                ep_steps += 1
+                if ticks_rem is not None:
+                    ticks_rem -= 1
+                done = bool(term or trunc)
+                if viewer is not None and viewer.is_running():
+                    viewer.sync()
+            if n_eps > 1:
+                ep_info = state["info"]
+                print(
+                    f"[tandem ep={ep}] steps={ep_steps} legal={int(bool(ep_info.get('legal_delivery')))} "
+                    f"pins={int(ep_info.get('credited_pins', 0))} "
+                    f"strike={int(bool(ep_info.get('legal_strike')))} "
+                    f"reason={ep_info.get('end_reason', 'incomplete')}",
+                    flush=True,
+                )
+            if ticks_rem is not None and ticks_rem <= 0:
+                break
 
     def _fin(_r: Runner, arrs: dict[str, np.ndarray]) -> dict[str, Any]:
         info = state["info"]
@@ -738,17 +854,29 @@ def run_tandem(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
         if len(arrs["t"]) > 0:
             rms = np.round(np.sqrt(np.mean((arrs["target"][:, :4] - arrs["q_real"][:, :4]) ** 2, axis=0)), 4)
             print(f"[tandem] Command vs real RMS (rad): {rms.tolist()}", flush=True)
-        obs_dim = int(env.observation_space["actor"].shape[0])
         return {
             "obs_actor": (
-                np.asarray(obs_hist, dtype=np.float32) if obs_hist else np.zeros((0, obs_dim), dtype=np.float32)
+                np.asarray(obs_hist, dtype=np.float32) if obs_hist else np.zeros((0, wrapped_obs_dim), dtype=np.float32)
             ),
             "qd": np.asarray(qd_hist, dtype=np.float32) if qd_hist else np.zeros((0, 4), dtype=np.float32),
             "legal_strike": np.bool_(strike),
             "credited_pins": np.int64(pins),
         }
 
-    return _run_and_save("tandem", args, cal, guard, home6, signs, env._control_dt, _run, _fin, settle_ticks=20)
+    try:
+        return _run_and_save(
+            "tandem", args, cal, guard, home6, signs, env._control_dt, _run, _fin,
+            settle_ticks=20, on_tick=_on_tick if args.gui else None,
+        )
+    finally:
+        if viewer is not None:
+            hold_s = max(0.0, float(args.hold_gui_s))
+            if hold_s > 0.0:
+                hold_end = time.perf_counter() + hold_s
+                while viewer.is_running() and time.perf_counter() < hold_end:
+                    viewer.sync()
+                    time.sleep(0.05)
+            viewer.close()
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -762,6 +890,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         sp.add_argument("--port", type=str, default=None, help="Serial port for live SO-101 servos.")
         sp.add_argument("--robot-id", type=str, default=DEFAULT_ROBOT_ID, help="lerobot calibration id.")
         sp.add_argument("--joint-signs", type=str, default=None, help="5 comma-separated +-1 signs for arm joints.")
+        sp.add_argument("--workspace-config", type=str, default=None, help="Path to workspace YAML config.")
+        sp.add_argument(
+            "--max-tracking-err", type=float, default=0.60, help="Max allowed |target - q_meas| (rad) before fault."
+        )
+        sp.add_argument("--servo-p", type=int, default=16, help="Feetech P_Coefficient written at connect time.")
         sp.add_argument(
             "--fake-tau-s", type=float, default=0.05, help="Lag tau (s) for dry-run arm (match shadow t90/2.3)."
         )
@@ -770,6 +903,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         if mode in ("replay", "tandem"):
             sp.add_argument("--checkpoint", type=Path, required=True, help="Path to .pt checkpoint.")
             sp.add_argument("--seed", type=int, default=0, help="Reset seed (dr=False makes rollouts seed-invariant).")
+        if mode == "tandem":
+            sp.add_argument("--gui", action="store_true", help="Show twin sim in MuJoCo viewer (use mjpython on macOS).")
+            sp.add_argument("--hold-gui-s", type=float, default=2.5, help="Seconds to keep tandem GUI open at end.")
+            sp.add_argument("--episodes", type=int, default=1, help="Number of sequential tandem episodes.")
+            sp.add_argument("--reset-delay", type=float, default=2.0, help="Pause (s) between tandem episodes.")
         if mode == "replay":
             sp.add_argument("--allow-non-strike", action="store_true", help="Allow replaying a non-striking rollout.")
     return p.parse_args(argv)

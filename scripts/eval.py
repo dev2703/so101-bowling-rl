@@ -45,10 +45,21 @@ def evaluate(args: argparse.Namespace) -> dict[str, object]:
     use_random = args.random or args.checkpoint is None
     rng = np.random.default_rng(args.seed)
     ws_cfg = load_config(args.workspace_config)
-    base_env = SO101BowlingEnv(cfg=ws_cfg, seed=args.seed, dr=args.dr)
+    viewer = None
+
+    def _sync_coast() -> None:
+        if viewer is not None and viewer.is_running():
+            viewer.sync()
+            time.sleep(base_env._control_dt)
+
+    base_env = SO101BowlingEnv(
+        cfg=ws_cfg,
+        seed=args.seed,
+        dr=args.dr,
+        on_coast_step=_sync_coast if args.gui else None,
+    )
     env: SO101BowlingEnv | ActorHistoryWrapper = base_env
     actor = obs_mean = obs_std = None
-    viewer = None
 
     returns: list[float] = []
     legals: list[bool] = []
@@ -68,6 +79,17 @@ def evaluate(args: argparse.Namespace) -> dict[str, object]:
                 raise ValueError(
                     f"Checkpoint expects {obs_mean.shape[0]}D actor observations, but the env returns {env_obs_dim}D"
                 )
+            print(
+                f"Evaluating algo={meta['algo']} history_len={meta['history_len']} "
+                f"workspace_config={args.workspace_config or 'default'} dr={base_env.dr_enabled}",
+                flush=True,
+            )
+        else:
+            print(
+                f"Evaluating policy=random workspace_config={args.workspace_config or 'default'} "
+                f"dr={base_env.dr_enabled}",
+                flush=True,
+            )
         if args.gui:
             import mujoco.viewer
 

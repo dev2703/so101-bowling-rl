@@ -238,7 +238,13 @@ def test_guard():
     with pytest.raises(run_real.SafetyFault, match="outside limits"):
         guard.check_target({**home6, "shoulder_pan": limits["shoulder_pan"][1] + 0.01}, home6)
     with pytest.raises(run_real.SafetyFault, match="Tracking divergence"):
-        guard.check_target({**home6, "shoulder_pan": home6["shoulder_pan"] + 0.36}, home6)
+        guard.check_target({**home6, "shoulder_pan": home6["shoulder_pan"] + guard.max_tracking_err + 0.01}, home6)
+    tight_guard = run_real.SafetyGuard(
+        env.model, env.ids, limits,
+        z_floor=cfg.table.pad_thickness + 0.015, x_max=cfg.delivery.foul_line_x, max_tracking_err=0.35,
+    )
+    with pytest.raises(run_real.SafetyFault, match="Tracking divergence"):
+        tight_guard.check_target({**home6, "shoulder_pan": home6["shoulder_pan"] + 0.36}, home6)
     with pytest.raises(run_real.SafetyFault, match="foul line"):
         run_real.SafetyGuard(env.model, env.ids, limits, z_floor=cfg.table.pad_thickness + 0.015, x_max=0.2).check_target(home6, home6)
     with pytest.raises(run_real.SafetyFault, match="floor limit"):
@@ -556,3 +562,104 @@ def test_live_flag_errors(tmp_path: Path, monkeypatch, capsys):
     with pytest.raises(SystemExit) as exc:
         run_real.main(["shadow", "--live", "--port", "/dev/null"])
     assert exc.value.code == 2 and "lerobot" in capsys.readouterr().err
+
+
+def test_real_arm_lag_and_all_algos_tandem(tmp_path: Path, monkeypatch):
+    from so101_bowling.algos import DeterministicActor, SquashedActor, TwinQCritic, save_offpolicy_checkpoint
+
+    _cfg, cal, _limits, env, _guard, home6 = _make_guard()
+
+    # Build synthetic checkpoints for ppo, ppo_history (history_len=4), sac, and td3.
+    ckpts: dict[str, tuple[Path, int]] = {}
+    ckpts["ppo"] = (_make_synthetic_ckpt(tmp_path, max_action_rad=0.15, action_ema_alpha=0.5, name="ppo.pt"), 1)
+
+    hist_len = 4
+    hist_path = tmp_path / "ppo_hist.pt"
+    m_hist = ActorCritic(37 * hist_len, 4, hidden=32, critic_obs_dim=69)
+    opt_hist = torch.optim.Adam(m_hist.parameters(), lr=1e-3)
+    save_checkpoint(
+        hist_path, m_hist, opt_hist, RunningObsNorm(37 * hist_len), RunningObsNorm(69),
+        37 * hist_len, 69, 4,
+        {"hidden": 32, "history_len": hist_len, "max_action_rad": 0.15, "action_ema_alpha": 0.5},
+        1, (-1.0, 0.0, 0.0),
+    )
+    payload_h = torch.load(hist_path, map_location="cpu", weights_only=True)
+    payload_h["algo"] = "ppo_history"
+    payload_h["history_len"] = hist_len
+    torch.save(payload_h, hist_path)
+    ckpts["ppo_history"] = (hist_path, hist_len)
+
+    critic = TwinQCritic(69, 4, hidden=32)
+    c_opt = torch.optim.Adam(critic.parameters(), lr=1e-3)
+    for algo, actor_cls in (("sac", SquashedActor), ("td3", DeterministicActor)):
+        ap = tmp_path / f"{algo}.pt"
+        act_net = actor_cls(37, 4, hidden=32)
+        with torch.no_grad():
+            out_layer = act_net.mean if hasattr(act_net, "mean") else act_net.net[-2]
+            out_layer.weight.zero_()
+            out_layer.bias.zero_()
+        a_opt = torch.optim.Adam(act_net.parameters(), lr=1e-3)
+        save_offpolicy_checkpoint(
+            ap, algo=algo, actor=act_net, critic=critic, actor_opt=a_opt, critic_opt=c_opt,
+            actor_norm=RunningObsNorm(37), critic_norm=RunningObsNorm(69),
+            actor_obs_dim=37, critic_obs_dim=69, act_dim=4,
+            cfg_dict={"hidden": 32, "max_action_rad": 0.15, "action_ema_alpha": 0.5},
+            global_step=1, best_score=(-1.0, 0.0, 0.0),
+        )
+        ckpts[algo] = (ap, 1)
+
+    for algo, (ckpt_path, exp_hist) in ckpts.items():
+        _a, mean, _std, meta = run_real.load_validated_actor(ckpt_path, env)
+        assert meta["algo"] == algo and int(meta["history_len"]) == exp_hist
+        assert mean.shape == (37 * exp_hist,)
+        out_dir = tmp_path / f"tandem_{algo}"
+        rc = run_real.main(["tandem", "--checkpoint", str(ckpt_path), "--max-ticks", "25", "--out-dir", str(out_dir)])
+        assert rc == 0 and "lerobot" not in sys.modules
+        with np.load(next(out_dir.glob("tandem_*.npz"))) as d:
+            assert bool(d["fault"]) is False
+            assert d["obs_actor"].shape[1] == 37 * exp_hist
+            assert d["qd"].shape[1] == 4
+
+    class RealLagArm(MockArm):
+        """Models measured STS3215 lag: 1-tick deadtime + tau=0.085s + MAX_RELATIVE_TARGET."""
+
+        def __init__(self):
+            super().__init__(cal, home6, init_offset_rad=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), quantize=True)
+            self._delayed = {j: float(self._hw_pos[j]) for j in ALL_JOINTS}
+
+        def send_action(self, action):
+            caps = self.config.max_relative_target
+            alpha = 1.0 - np.exp(-0.05 / 0.085)
+            obs_now = self._current_obs()
+            sent: dict[str, float] = {}
+            for j in ALL_JOINTS:
+                cur, cap = obs_now[f"{j}.pos"], float(caps[j])
+                clipped = cur + max(-cap, min(cap, float(action[f"{j}.pos"]) - cur))
+                prev_goal = self._delayed[j]
+                self._delayed[j] = clipped
+                raw_goal = self._to_raw(j, prev_goal)
+                self.bus.goal_pos[j] = raw_goal
+                self._raw_float[j] += alpha * (raw_goal - self._raw_float[j])
+                raw_now = int(round(self._raw_float[j]))
+                self.bus.present_pos[j] = raw_now
+                self._hw_pos[j] = self._from_raw(j, raw_now)
+                sent[f"{j}.pos"] = clipped
+            return sent
+
+    root_ckpts = Path(__file__).resolve().parents[1] / "checkpoints"
+    safe_trained = [
+        ("ppo", root_ckpts / "colab_v3" / "ppo_2m_v3_fresh_h256_best.pt"),
+        ("ppo_history", root_ckpts / "colab_wave2" / "ppo_hist_1m5_hard3_best.pt"),
+        ("sac", root_ckpts / "local_wave2" / "sac_tuned_300k_hard3_best.pt"),
+        ("td3", root_ckpts / "local_wave2" / "td3_300k_hard3_best.pt"),
+    ]
+    for label, trained in safe_trained:
+        if trained.exists():
+            arm_lag = RealLagArm()
+            monkeypatch.setattr(run_real, "_make_arm", lambda *a, _arm=arm_lag, **kw: _arm)
+            t_dir = tmp_path / f"trained_lag_{label}"
+            assert run_real.main(["tandem", "--checkpoint", str(trained), "--out-dir", str(t_dir)]) == 0
+            with np.load(next(t_dir.glob("tandem_*.npz"))) as d:
+                assert bool(d["fault"]) is False
+                assert bool(d["legal_strike"]) is True
+                assert int(d["credited_pins"]) == 3
