@@ -52,25 +52,24 @@ uv run python scripts/benchmark.py --checkpoints checkpoints/ppo_best.pt checkpo
 
 All policies start every episode from the **Policy Home / Ready Pose** below (`configs/workspace.yaml` `robot.home_qpos`), measured from the base center (`x = 0, y = 0, z = 0` on the tabletop):
 
-```text
-Side view (+X forward toward pins, +Z up):
+```
 
-                       (o) wrist (+7.3 cm, z=+21.6 cm)
-                       / \   wrist_flex = +60.2 deg (+1.05 rad)
-         forearm      /   \
-        elbow=+60.2d /     \  closed gripper = pusher paddle
-                    /       \===[+]  paddle tip: (+20.5, 0.0, +12.6) cm
-   elbow (o)-------'              |
-(-4.3,+14.7) \                    v  (~7.5 cm behind ball)
-              \ upper_arm
-               \ (-88.8 deg, leaned back)       ball (r=4.85cm)       pins
-                \                                  _---_            _   _
-            +----(o) shoulder (+3.9,+6.2)         /     \          | | | |
-            | base  |                             |  O  |          | | | |
-        +---+-------+---+                         \     /          |_| |_|
-        |=== C-clamp ===|                          '---'           | | | |
+                       
+                       / \   
+                      /   \
+                     /     \ 
+                    /       \===[+]  
+            -------'              |
+             \                    v  (~7.5 cm behind ball)
+              \ 
+               \      
+                \                                              
+            +----               
+            | base  |                                 
+        +---+-------+---+                              
+        |=== C-clamp ===|                                 
   ======+===============+========[====================]============+=====+======
-  x=0cm                 x=8cm  mousepad (x=8..42cm)  x=28cm       x=62..72cm
+ 
 ```
 
 | Joint | `home_qpos` (rad) | Degrees / LeRobot | Physical Pose |
