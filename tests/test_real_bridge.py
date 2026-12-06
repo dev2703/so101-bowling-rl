@@ -172,6 +172,59 @@ class MockArm:
         self.bus.disconnect(disable_torque=self.config.disable_torque_on_disconnect)
 
 
+class RealLagArm(MockArm):
+    """Models measured STS3215 lag (1-tick deadtime + tau=0.085s + MAX_RELATIVE_TARGET) and optional elbow sag."""
+
+    def __init__(self, cal, home6, *, elbow_sag: float = 0.0):
+        super().__init__(cal, home6, init_offset_rad=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), quantize=True)
+        self._delayed = {f"{j}.pos": float(self._hw_pos[j]) for j in ALL_JOINTS}
+        self._elbow_sag = float(elbow_sag)
+
+    def send_action(self, action):
+        caps = self.config.max_relative_target
+        alpha = 1.0 - np.exp(-0.05 / 0.085)
+        obs_now = self._current_obs()
+        sent: dict[str, float] = {}
+        for j in ALL_JOINTS:
+            cur, cap = obs_now[f"{j}.pos"], float(caps[j])
+            sent[f"{j}.pos"] = cur + max(-cap, min(cap, float(action[f"{j}.pos"]) - cur))
+        goal = run_real._apply_elbow_sag(self._delayed, obs_now, self._cal, None, self._elbow_sag)
+        self._delayed = dict(sent)
+        for j in ALL_JOINTS:
+            raw_goal = self._to_raw(j, goal[f"{j}.pos"])
+            self.bus.goal_pos[j] = raw_goal
+            self._raw_float[j] += alpha * (raw_goal - self._raw_float[j])
+            raw_now = int(round(self._raw_float[j]))
+            self.bus.present_pos[j] = raw_now
+            self._hw_pos[j] = self._from_raw(j, raw_now)
+        return sent
+
+
+class ElbowOffsetArm(MockArm):
+    """Settles with a constant elbow offset below its goal; `jitter` alternates the offset sign every tick."""
+
+    def __init__(self, cal, home6, *, offset: float, jitter: float = 0.0):
+        super().__init__(cal, home6)
+        self._offset, self._jitter, self._n = float(offset), float(jitter), 0
+
+    def send_action(self, action):
+        self._n += 1
+        q = hw_to_mjcf(action, self._cal)
+        q["elbow_flex"] += self._offset + (self._jitter if self._n % 2 else -self._jitter)
+        out = super().send_action(mjcf_to_hw(q, self._cal))
+        return {**out, "elbow_flex.pos": action["elbow_flex.pos"]}
+
+
+class RecordingMockArm(MockArm):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.actions: list[dict[str, float]] = []
+
+    def send_action(self, action):
+        self.actions.append(dict(action))
+        return super().send_action(action)
+
+
 def _make_guard():
     cfg, cal = load_config(), load_calibration()
     limits = intersect_joint_limits(cal)
@@ -183,9 +236,15 @@ def _make_guard():
     return cfg, cal, limits, env, guard, run_real.home_q6(cfg, limits, cal)
 
 
-def _make_synthetic_ckpt(tmp_path: Path, *, max_action_rad=None, action_ema_alpha=None, name="ckpt.pt") -> Path:
+def _make_synthetic_ckpt(
+    tmp_path: Path, *, max_action_rad=None, action_ema_alpha=None, name="ckpt.pt", const_action=None
+) -> Path:
     ckpt_path = tmp_path / name
     model = ActorCritic(37, 4, hidden=32)
+    if const_action is not None:
+        with torch.no_grad():
+            model.actor.mean.weight.zero_()
+            model.actor.mean.bias.copy_(torch.tensor(const_action, dtype=torch.float32))
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
     cfg_dict: dict[str, object] = {"hidden": 32}
     if max_action_rad is not None:
@@ -620,32 +679,6 @@ def test_real_arm_lag_and_all_algos_tandem(tmp_path: Path, monkeypatch):
             assert d["obs_actor"].shape[1] == 37 * exp_hist
             assert d["qd"].shape[1] == 4
 
-    class RealLagArm(MockArm):
-        """Models measured STS3215 lag: 1-tick deadtime + tau=0.085s + MAX_RELATIVE_TARGET."""
-
-        def __init__(self):
-            super().__init__(cal, home6, init_offset_rad=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), quantize=True)
-            self._delayed = {j: float(self._hw_pos[j]) for j in ALL_JOINTS}
-
-        def send_action(self, action):
-            caps = self.config.max_relative_target
-            alpha = 1.0 - np.exp(-0.05 / 0.085)
-            obs_now = self._current_obs()
-            sent: dict[str, float] = {}
-            for j in ALL_JOINTS:
-                cur, cap = obs_now[f"{j}.pos"], float(caps[j])
-                clipped = cur + max(-cap, min(cap, float(action[f"{j}.pos"]) - cur))
-                prev_goal = self._delayed[j]
-                self._delayed[j] = clipped
-                raw_goal = self._to_raw(j, prev_goal)
-                self.bus.goal_pos[j] = raw_goal
-                self._raw_float[j] += alpha * (raw_goal - self._raw_float[j])
-                raw_now = int(round(self._raw_float[j]))
-                self.bus.present_pos[j] = raw_now
-                self._hw_pos[j] = self._from_raw(j, raw_now)
-                sent[f"{j}.pos"] = clipped
-            return sent
-
     root_ckpts = Path(__file__).resolve().parents[1] / "checkpoints"
     safe_trained = [
         ("ppo", root_ckpts / "colab_v3" / "ppo_2m_v3_fresh_h256_best.pt"),
@@ -655,7 +688,7 @@ def test_real_arm_lag_and_all_algos_tandem(tmp_path: Path, monkeypatch):
     ]
     for label, trained in safe_trained:
         if trained.exists():
-            arm_lag = RealLagArm()
+            arm_lag = RealLagArm(cal, home6)
             monkeypatch.setattr(run_real, "_make_arm", lambda *a, _arm=arm_lag, **kw: _arm)
             t_dir = tmp_path / f"trained_lag_{label}"
             assert run_real.main(["tandem", "--checkpoint", str(trained), "--out-dir", str(t_dir)]) == 0
@@ -663,3 +696,270 @@ def test_real_arm_lag_and_all_algos_tandem(tmp_path: Path, monkeypatch):
                 assert bool(d["fault"]) is False
                 assert bool(d["legal_strike"]) is True
                 assert int(d["credited_pins"]) == 3
+
+
+def test_npz_fault_reason_traceback_ramp_and_dwell(tmp_path: Path, monkeypatch):
+    _cfg, cal, _lim, _env, _g, home6 = _make_guard()
+
+    assert run_real.main(["shadow", "--max-ticks", "10", "--out-dir", str(tmp_path / "ok")]) == 0
+    with np.load(next((tmp_path / "ok").glob("shadow_*.npz"))) as d:
+        assert str(d["fault_reason"]) == "" and str(d["fault_traceback"]) == ""
+        assert len(d["t"]) == len(d["target"]) == len(d["q_real"]) == len(d["dwell_ms"]) == 10
+        n_ramp = len(d["ramp_t"])
+        assert n_ramp >= 20 and d["ramp_target"].shape == d["ramp_q_real"].shape == (n_ramp, 6)
+
+    class FailInRamp(MockArm):
+        reads = 0
+
+        def get_observation(self):
+            self.reads += 1
+            if self.reads == 5:
+                raise RuntimeError("serial timeout")
+            return super().get_observation()
+
+    monkeypatch.setattr(run_real, "_make_arm", lambda *a, **kw: FailInRamp(cal, home6))
+    with pytest.raises(run_real.SafetyFault, match="get_observation failed"):
+        run_real.main(["shadow", "--max-ticks", "10", "--out-dir", str(tmp_path / "bad")])
+    with np.load(next((tmp_path / "bad").glob("shadow_*.npz"))) as d:
+        assert bool(d["fault"]) is True
+        assert "SafetyFault" in str(d["fault_reason"]) and "serial timeout" in str(d["fault_reason"])
+        assert "Traceback" in str(d["fault_traceback"])
+        assert len(d["t"]) == 0 and len(d["ramp_t"]) > 0 and d["ramp_q_real"].shape[1] == 6
+
+
+def test_slow_work_between_ticks_does_not_starve_dwell():
+    _cfg, cal, _lim, _env, guard, home6 = _make_guard()
+
+    # Single 200 ms inter-tick spike recovers cleanly; 3 consecutive 200 ms stalls fault.
+    t_now = [0.0]
+    runner = run_real.Runner(MockArm(cal, home6), cal, guard, home6, live=False, clock=lambda: t_now[0])
+    runner.sleep_fn = lambda s: t_now.__setitem__(0, t_now[0] + s)
+    runner.connect_and_verify()
+    runner.tick(home6)
+    t_now[0] += 0.2  # single viewer.sync() stall between ticks
+    runner.tick(home6)
+    runner.tick(home6)
+    runner.shutdown(fault=False)
+    assert runner.dwell_ms[0] == pytest.approx(50.0)
+    assert runner.dwell_ms[2] >= 32.5 - 1e-9
+
+    t_stall = [0.0]
+    r_stall = run_real.Runner(MockArm(cal, home6), cal, guard, home6, live=False, clock=lambda: t_stall[0])
+    r_stall.sleep_fn = lambda s: t_stall.__setitem__(0, t_stall[0] + s)
+    r_stall.connect_and_verify()
+    r_stall.tick(home6)
+    with pytest.raises(run_real.SafetyFault, match="overran deadline 3 times"):
+        for _ in range(4):
+            t_stall[0] += 0.2
+            r_stall.tick(home6)
+    r_stall.shutdown(fault=True)
+
+    # Normal 20 Hz bus (2 ms send + 10 ms read + 2 ms sleep overshoot + 1 ms work) stays locked <= 50.5 ms with dwell >= 32.5 ms.
+    t2 = [0.0]
+
+    class TimedMockArm(MockArm):
+        def send_action(self, action):
+            t2[0] += 0.002
+            return super().send_action(action)
+
+        def get_observation(self):
+            t2[0] += 0.010
+            return super().get_observation()
+
+    r2 = run_real.Runner(TimedMockArm(cal, home6), cal, guard, home6, dt_s=0.05, live=False, clock=lambda: t2[0])
+    r2.sleep_fn = lambda s: t2.__setitem__(0, t2[0] + s + 0.002)
+    r2.connect_and_verify()
+    for _ in range(10):
+        r2.tick(home6)
+        t2[0] += 0.001  # policy/GUI work between ticks
+    r2.shutdown(fault=False)
+    periods_ms = np.diff(r2.t) * 1000.0
+    assert float(np.mean(periods_ms)) <= 50.5
+    assert all(d >= 32.5 - 1e-9 for d in r2.dwell_ms)
+
+    # Chronically overloaded 20 Hz bus (2 ms send + 25 ms read + 32.5 ms min_dwell > 50 ms) faults instead of drifting.
+    t_over = [0.0]
+
+    class OverloadedArm(MockArm):
+        def send_action(self, action):
+            t_over[0] += 0.002
+            return super().send_action(action)
+
+        def get_observation(self):
+            t_over[0] += 0.025
+            return super().get_observation()
+
+    r_over = run_real.Runner(OverloadedArm(cal, home6), cal, guard, home6, dt_s=0.05, live=False, clock=lambda: t_over[0])
+    r_over.sleep_fn = lambda s: t_over.__setitem__(0, t_over[0] + s)
+    r_over.connect_and_verify()
+    with pytest.raises(run_real.SafetyFault, match="overran deadline 3 times"):
+        for _ in range(12):
+            r_over.tick(home6)
+    r_over.shutdown(fault=True)
+
+    # At 100 Hz (dt_s=0.01), 2 ms send + 2 ms read preserves >= 5.0 ms min_dwell and stays locked.
+    t3 = [0.0]
+
+    class Fast100HzArm(MockArm):
+        def send_action(self, action):
+            t3[0] += 0.002
+            return super().send_action(action)
+
+        def get_observation(self):
+            t3[0] += 0.002
+            return super().get_observation()
+
+    r3 = run_real.Runner(Fast100HzArm(cal, home6), cal, guard, home6, dt_s=0.01, live=False, clock=lambda: t3[0])
+    r3.sleep_fn = lambda s: t3.__setitem__(0, t3[0] + s)
+    r3.connect_and_verify()
+    for _ in range(6):
+        r3.tick(home6)
+    r3.shutdown(fault=False)
+    assert all(d >= 5.0 - 1e-9 for d in r3.dwell_ms)
+    assert float(np.mean(np.diff(r3.t) * 1000.0)) <= 10.5
+
+
+@pytest.mark.parametrize("value", ["0", "65"])
+def test_servo_p_bounds(value: str, capsys):
+    with pytest.raises(SystemExit) as exc:
+        run_real.main(["shadow", "--servo-p", value])
+    assert exc.value.code == 2 and "--servo-p" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("offset", "jitter", "settles"),
+    [(0.05, 0.0, True), (0.075, 0.0, True), (0.12, 0.0, False), (0.0, 0.02, False)],
+)
+def test_ramp_settle_gravity_tolerance_and_velocity(offset: float, jitter: float, settles: bool):
+    _cfg, cal, _lim, _env, guard, home6 = _make_guard()
+    runner = run_real.Runner(ElbowOffsetArm(cal, home6, offset=offset, jitter=jitter), cal, guard, home6, live=False)
+    if settles:
+        runner.run_session(lambda _: None)
+    else:
+        with pytest.raises(run_real.SafetyFault, match="failed to settle"):
+            runner.run_session(lambda _: None)
+
+
+@pytest.mark.parametrize("dt_s", [0.05, 0.025, 0.0125, 0.01])
+def test_ramp_rejects_hunting_at_all_rates(dt_s: float):
+    _cfg, cal, _lim, _env, guard, home6 = _make_guard()
+    arm = ElbowOffsetArm(cal, home6, offset=0.0, jitter=0.05)
+    runner = run_real.Runner(arm, cal, guard, home6, dt_s=dt_s, live=False)
+    with pytest.raises(run_real.SafetyFault, match="failed to settle"):
+        runner.run_session(lambda _: None)
+
+
+def test_ramp_settles_at_sub_dt_with_encoder_jitter():
+    _cfg, cal, _lim, _env, guard, home6 = _make_guard()
+
+    class JitterArm(MockArm):
+        reads = 0
+
+        def get_observation(self):
+            self.reads += 1
+            obs = super().get_observation()
+            obs["elbow_flex.pos"] += (2 if self.reads % 2 else -2) * 360.0 / (cal.counts_per_rev - 1)
+            return obs
+
+    run_real.Runner(JitterArm(cal, home6, quantize=True), cal, guard, home6, dt_s=0.01).run_session(lambda _: None)
+
+
+def test_post_episode_hold_uses_present_pose():
+    _cfg, cal, _lim, _env, guard, home6 = _make_guard()
+    arm = RecordingMockArm(cal, home6)
+    runner = run_real.Runner(arm, cal, guard, home6, live=False)
+    seen: dict[str, object] = {}
+    swing = {**home6, "shoulder_pan": home6["shoulder_pan"] + 0.3}
+
+    def _run(r):
+        for _ in range(2):
+            r.tick(swing)
+        seen["n"], seen["q"] = len(arm.actions), dict(r.q_meas)
+
+    runner.run_session(_run, settle_ticks=5)
+    q_release, n = seen["q"], seen["n"]
+    assert abs(q_release["shoulder_pan"] - swing["shoulder_pan"]) > 0.02
+    expected = mjcf_to_hw(q_release, cal)
+    for action in arm.actions[n : n + 5]:
+        assert action["shoulder_pan.pos"] == pytest.approx(expected["shoulder_pan.pos"], abs=1e-9)
+
+
+def test_tandem_holds_present_once_per_coast_headless(tmp_path: Path, monkeypatch):
+    ckpt = _make_synthetic_ckpt(tmp_path, const_action=[0.0, 0.0, 0.0, 0.0])
+    calls = [0]
+    real_hold = run_real._hold_present
+
+    def _counting_hold(robot):
+        calls[0] += 1
+        return real_hold(robot)
+
+    monkeypatch.setattr(run_real, "_hold_present", _counting_hold)
+    argv = ["tandem", "--checkpoint", str(ckpt), "--episodes", "2", "--reset-delay", "0", "--out-dir", str(tmp_path)]
+    assert run_real.main(argv) == 0
+    assert calls[0] == 3  # connect + first coast callback of each episode
+
+
+def test_replay_interp_lead_and_elbow_ff(tmp_path: Path, capsys):
+    _cfg, _cal, limits, env, _guard, home6 = _make_guard()
+    ckpt = _make_synthetic_ckpt(tmp_path, const_action=[0.3, 0.2, -0.2, 0.1])
+    base = ["replay", "--checkpoint", str(ckpt), "--allow-non-strike", "--max-ticks", "10", "--out-dir"]
+    assert run_real.main([*base, str(tmp_path / "plain")]) == 0
+    opts = ["--interp-substeps", "4", "--lead-s", "0.05", "--elbow-ff", "0.02"]
+    capsys.readouterr()
+    assert run_real.main([*base, str(tmp_path / "comp"), *opts]) == 0
+    assert "Real vs sim RMS" in capsys.readouterr().out
+    with np.load(next((tmp_path / "plain").glob("replay_*.npz"))) as d:
+        nominal = d["target"]
+    with np.load(next((tmp_path / "comp").glob("replay_*.npz"))) as d:
+        got = d["target"]
+        assert len(got) == 40 and len(d["q_sim"]) == 10 and int(d["interp_substeps"]) == 4
+        assert bool(d["fault"]) is False
+
+    q = np.vstack([[home6[j] for j in ALL_JOINTS], nominal])
+    cmd = q[1:] + 0.05 * (q[1:] - q[:-1]) / env._control_dt
+    cmd[:, 2] -= 0.02
+    cmd[:, 4:] = nominal[:, 4:]
+    cmd = np.clip(cmd, [limits[j][0] for j in ALL_JOINTS], [limits[j][1] for j in ALL_JOINTS])
+    prev = np.vstack([q[:1], cmd[:-1]])
+    expected = np.concatenate([[a + (s / 4) * (b - a) for s in range(1, 5)] for a, b in zip(prev, cmd)])
+    assert np.allclose(got, expected, atol=1e-12)
+
+    # An unsafe compensated waypoint is rejected before any motion (and before any telemetry is written).
+    with pytest.raises(run_real.SafetyFault, match=r"\[target\]"):
+        run_real.main([*base, str(tmp_path / "unsafe"), "--elbow-ff=-2.0"])
+    assert not list((tmp_path / "unsafe").glob("*.npz"))
+    with pytest.raises(SystemExit) as exc:
+        run_real.main([*base, str(tmp_path / "zero"), "--interp-substeps", "0"])
+    assert exc.value.code == 2
+    for bad_flag in (["--interp-substeps", "11"], ["--fake-dead-ticks", "-1"], ["--fake-elbow-sag", "-0.01"]):
+        with pytest.raises(SystemExit) as exc_bad:
+            run_real.main([*base, str(tmp_path / "bad_flag"), *bad_flag])
+        assert exc_bad.value.code == 2
+
+
+def test_dry_run_dead_ticks_and_elbow_sag(tmp_path: Path):
+    argv = ["shadow", "--fake-dead-ticks", "1", "--fake-elbow-sag", "0.046", "--out-dir", str(tmp_path)]
+    assert run_real.main(argv) == 0
+    with np.load(next(tmp_path.glob("shadow_*.npz"))) as d:
+        q_real = d["q_real"][:, 2]
+        err = d["target"][:, 2] - q_real
+    # Elbow is the third active joint: schedule ticks 280..420 are home, +0.15, home, -0.15, home.
+    assert q_real[300] == pytest.approx(q_real[299], abs=1e-6)  # first tick of the +0.15 step: still deadtime
+    assert q_real[301] - q_real[300] > 0.05
+    assert err[329] == pytest.approx(0.0, abs=0.005)  # lowering tracks
+    assert err[359] == pytest.approx(-0.046, abs=0.005)  # lifting back stalls short
+    assert err[389] == pytest.approx(-0.046, abs=0.005)
+
+
+def test_trained_ppo_history_strikes_with_elbow_sag(tmp_path: Path, monkeypatch):
+    trained = Path(__file__).resolve().parents[1] / "checkpoints" / "colab_wave2" / "ppo_hist_1m5_hard3_best.pt"
+    if not trained.exists():
+        pytest.skip(f"missing {trained}")
+    _cfg, cal, _lim, _env, _g, home6 = _make_guard()
+    arm = RealLagArm(cal, home6, elbow_sag=0.046)
+    monkeypatch.setattr(run_real, "_make_arm", lambda *a, **kw: arm)
+    assert run_real.main(["tandem", "--checkpoint", str(trained), "--out-dir", str(tmp_path)]) == 0
+    with np.load(next(tmp_path.glob("tandem_*.npz"))) as d:
+        assert bool(d["fault"]) is False
+        assert bool(d["legal_strike"]) is True
+        assert np.min(d["target"][:, 2] - d["q_real"][:, 2]) < -0.04  # sag was actually exercised

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from collections.abc import Callable, Mapping
 from datetime import datetime
 import importlib.util
@@ -12,6 +13,7 @@ import signal
 import sys
 import threading
 import time
+import traceback
 from types import SimpleNamespace
 from typing import Any
 
@@ -36,6 +38,10 @@ MAX_RELATIVE_TARGET: dict[str, float] = {
 }
 DEFAULT_ROBOT_ID = "aligned_follower"
 DEFAULT_OUT_DIR = Path("runs/real")
+NOMINAL_DT_S = 0.05  # 20 Hz control tick
+GRAVITY_JOINTS = ("shoulder_lift", "elbow_flex")
+GRAVITY_SETTLE_TOL = 0.09
+SETTLE_VEL_TOL = 0.015  # rad of motion per nominal tick
 
 
 class SafetyFault(RuntimeError):
@@ -98,12 +104,26 @@ def parse_joint_signs(raw: str | None) -> dict[str, float] | None:
     return out
 
 
+def _apply_elbow_sag(goal_hw: Mapping[str, float], cur_hw: Mapping[str, float], cal: CalibrationMap,
+                     signs: Mapping[str, float] | None, sag_rad: float) -> dict[str, float]:
+    """Stall a lifting elbow (decreasing mjcf elbow_flex) sag_rad short of its goal; lowering tracks."""
+    out = dict(goal_hw)
+    if sag_rad > 0.0:
+        goal, cur = hw_to_mjcf(goal_hw, cal, signs), hw_to_mjcf(cur_hw, cal, signs)
+        if goal["elbow_flex"] < cur["elbow_flex"]:
+            goal["elbow_flex"] = min(cur["elbow_flex"], goal["elbow_flex"] + sag_rad)
+            out["elbow_flex.pos"] = mjcf_to_hw(goal, cal, signs)["elbow_flex.pos"]
+    return out
+
+
 class _DryRunArm:
     """Minimal first-order lag arm for default offline dry runs."""
 
     def __init__(self, cal: CalibrationMap, home6: Mapping[str, float], *,
-                 signs: Mapping[str, float] | None = None, tau_s: float = 0.05, dt_s: float = 0.05) -> None:
+                 signs: Mapping[str, float] | None = None, tau_s: float = 0.05, dt_s: float = 0.05,
+                 dead_ticks: int = 0, elbow_sag: float = 0.0) -> None:
         self._tau_s, self._dt_s = float(tau_s), float(dt_s)
+        self._cal, self._signs, self._elbow_sag = cal, signs, float(elbow_sag)
         self.is_calibrated = True
         self.config = SimpleNamespace(
             position_p_coefficient=16, position_i_coefficient=0, position_d_coefficient=32,
@@ -117,6 +137,8 @@ class _DryRunArm:
         q0 = {j: float(home6[j]) + off for j, off in zip(ALL_JOINTS, (0.02, -0.02, 0.02, -0.02, 0.0, 0.0))}
         hw0 = mjcf_to_hw(q0, cal, signs)
         self._hw_pos = {j: float(hw0[f"{j}.pos"]) for j in ALL_JOINTS}
+        # Deadtime is given in 20 Hz ticks so it stays constant in seconds at interpolated sub-dt.
+        self._pending = deque(dict(hw0) for _ in range(max(0, round(dead_ticks * NOMINAL_DT_S / self._dt_s))))
         self.bus = SimpleNamespace(
             is_connected=False,
             disconnect=lambda disable_torque=True: setattr(self.bus, "is_connected", False),
@@ -139,9 +161,12 @@ class _DryRunArm:
         sent: dict[str, float] = {}
         for j in ALL_JOINTS:
             cur, cap = self._hw_pos[j], float(caps[j])
-            clipped = cur + max(-cap, min(cap, float(action[f"{j}.pos"]) - cur))
-            self._hw_pos[j] = cur + alpha * (clipped - cur)
-            sent[f"{j}.pos"] = clipped
+            sent[f"{j}.pos"] = cur + max(-cap, min(cap, float(action[f"{j}.pos"]) - cur))
+        self._pending.append(sent)
+        goal = _apply_elbow_sag(self._pending.popleft(), self.get_observation(), self._cal, self._signs,
+                                self._elbow_sag)
+        for j in ALL_JOINTS:
+            self._hw_pos[j] += alpha * (goal[f"{j}.pos"] - self._hw_pos[j])
         return sent
 
     def disconnect(self) -> None:
@@ -267,6 +292,10 @@ class Runner:
         self.send_ms: list[float] = []
         self.read_ms: list[float] = []
         self.loop_ms: list[float] = []
+        self.dwell_ms: list[float] = []
+        self.ramp_t: list[float] = []
+        self.ramp_target_log: list[np.ndarray] = []
+        self.ramp_q_real_log: list[np.ndarray] = []
 
     def log_arrays(self) -> dict[str, np.ndarray]:
         empty6 = np.zeros((0, len(ALL_JOINTS)), dtype=np.float64)
@@ -277,6 +306,10 @@ class Runner:
             "send_ms": np.asarray(self.send_ms, dtype=np.float64),
             "read_ms": np.asarray(self.read_ms, dtype=np.float64),
             "loop_ms": np.asarray(self.loop_ms, dtype=np.float64),
+            "dwell_ms": np.asarray(self.dwell_ms, dtype=np.float64),
+            "ramp_t": np.asarray(self.ramp_t, dtype=np.float64),
+            "ramp_target": np.asarray(self.ramp_target_log, dtype=np.float64) if self.ramp_t else empty6,
+            "ramp_q_real": np.asarray(self.ramp_q_real_log, dtype=np.float64) if self.ramp_t else empty6,
         }
 
     def connect_and_verify(self) -> None:
@@ -317,11 +350,13 @@ class Runner:
         self.q_meas, self.last_target = q0, dict(q0)
 
     def tick(self, target6: Mapping[str, float], *, enforce_sigint: bool = True,
-             record: bool = True, target_limit_slack: float = 0.0) -> dict[str, float]:
+             record: bool = True, ramp: bool = False, target_limit_slack: float = 0.0) -> dict[str, float]:
         if enforce_sigint and self.sigint_requested:
             raise SafeExitRequested("SIGINT requested")
         t_loop0 = float(self.clock())
         self._t0 = t_loop0 if self._t0 is None else self._t0
+        # Lock periodic cadence to the += dt_s grid; reserve min_dwell before get_observation.
+        min_dwell = max(0.0, min(0.65 * self.dt_s, self.dt_s - 0.005))
         self._t_next = (t_loop0 + self.dt_s) if self._t_next is None else (self._t_next + self.dt_s)
         self.guard.check_target(target6, self.q_meas, target_limit_slack=target_limit_slack)
         hw_cmd = mjcf_to_hw(target6, self.cal, self.signs)
@@ -332,21 +367,18 @@ class Runner:
             sent = self.robot.send_action(hw_cmd)
         except Exception as exc:
             raise SafetyFault(f"send_action failed: {exc}") from exc
-        send_ms = (float(self.clock()) - t_s0) * 1000.0
+        t_s1 = float(self.clock())
+        send_ms = (t_s1 - t_s0) * 1000.0
         clipped = [j for j in ALL_JOINTS if abs(float(sent[f"{j}.pos"]) - float(hw_cmd[f"{j}.pos"])) > 1e-3]
         if clipped:
             print(f"WARNING: max_relative_target clipped joints: {clipped}", file=sys.stderr, flush=True)
 
         now = float(self.clock())
-        if now > self._t_next + self.dt_s:
-            self._overruns += 1
-            self._t_next = now
-            if self._overruns >= 3:
-                raise SafetyFault(f"Control loop overran deadline {self._overruns} times in a row")
-        else:
-            self._overruns = 0
-            if self._t_next > now:
-                self.sleep_fn(self._t_next - now)
+        pre_overrun = now > self._t_next + self.dt_s
+        if not pre_overrun:
+            t_wake = max(self._t_next, t_s1 + min_dwell)
+            if t_wake > now:
+                self.sleep_fn(t_wake - now)
 
         t_r0 = float(self.clock())
         try:
@@ -354,6 +386,14 @@ class Runner:
         except Exception as exc:
             raise SafetyFault(f"get_observation failed: {exc}") from exc
         t_r1 = float(self.clock())
+        if t_r1 > self._t_next + self.dt_s:
+            self._overruns += 1
+            if self._overruns >= 3:
+                raise SafetyFault(f"Control loop overran deadline {self._overruns} times in a row")
+            if pre_overrun:
+                self._t_next = t_r1
+        else:
+            self._overruns = 0
         q_new = hw_to_mjcf(obs, self.cal, self.signs)
         self.guard.check_pose(q_new, label="measured", limit_slack=0.15)
         self.q_meas, self.last_target = q_new, {j: float(target6[j]) for j in ALL_JOINTS}
@@ -364,6 +404,11 @@ class Runner:
             self.send_ms.append(send_ms)
             self.read_ms.append((t_r1 - t_r0) * 1000.0)
             self.loop_ms.append((t_r1 - t_loop0) * 1000.0)
+            self.dwell_ms.append((t_r0 - t_s1) * 1000.0)
+        elif ramp:
+            self.ramp_t.append(t_r1 - self._t0)
+            self.ramp_target_log.append(_q6_vec(self.last_target))
+            self.ramp_q_real_log.append(_q6_vec(q_new))
         if self.on_tick is not None:
             self.on_tick(q_new)
         return q_new
@@ -388,14 +433,27 @@ class Runner:
                 raise SafetyFault(f"Unsafe ramp waypoint ({exc}) — move the arm closer to home by hand") from exc
             wps.append((wp, slack))
         for wp, slack in wps:
-            self.tick(wp, enforce_sigint=enforce_sigint, record=False, target_limit_slack=slack)
-        streak = 0
-        for _ in range(max(settle_ticks, math.ceil(max_settle_s / self.dt_s))):
-            q_cur = self.tick(goal6, enforce_sigint=enforce_sigint, record=False)
-            streak = streak + 1 if max(abs(q_cur[j] - float(goal6[j])) for j in ALL_JOINTS) < settle_tol else 0
-            if streak >= settle_ticks:
+            self.tick(wp, enforce_sigint=enforce_sigint, record=False, ramp=True, target_limit_slack=slack)
+        tol = {j: max(settle_tol, GRAVITY_SETTLE_TOL) if j in GRAVITY_JOINTS else settle_tol for j in ALL_JOINTS}
+        # At interpolated sub-dt, span the same wall time so encoder jitter is not read as motion.
+        span = max(1, round(NOMINAL_DT_S / self.dt_s))
+        need, streak = settle_ticks * span, 0
+        q_hist = deque([self.q_meas], maxlen=span + 1)
+        for _ in range(max(need, math.ceil(max_settle_s / self.dt_s))):
+            q_cur = self.tick(goal6, enforce_sigint=enforce_sigint, record=False, ramp=True)
+            q_hist.append(q_cur)
+            settled = all(abs(q_cur[j] - float(goal6[j])) < tol[j] for j in ALL_JOINTS)
+            still = (
+                max(max(q[j] for q in q_hist) - min(q[j] for q in q_hist) for j in ALL_JOINTS) < SETTLE_VEL_TOL
+            )
+            streak = streak + 1 if settled and still else 0
+            if streak >= need:
                 return
-        raise SafetyFault(f"Arm failed to settle within {settle_tol} rad of target in {max_settle_s:.1f}s")
+        errs = {j: round(abs(q_hist[-1][j] - float(goal6[j])), 4) for j in ALL_JOINTS}
+        raise SafetyFault(
+            f"Arm failed to settle within {settle_tol} rad ({'/'.join(GRAVITY_JOINTS)}: "
+            f"{max(settle_tol, GRAVITY_SETTLE_TOL)}) of target in {max_settle_s:.1f}s; |err|={errs}"
+        )
 
     def hold_ticks(self, target6: Mapping[str, float], n_ticks: int, *, enforce_sigint: bool = True) -> None:
         for _ in range(n_ticks):
@@ -445,7 +503,11 @@ class Runner:
                 self.ramp_to(self.home6, enforce_sigint=True)
                 run_fn(self)
                 if settle_ticks > 0:
-                    self.hold_ticks(self.last_target, settle_ticks, enforce_sigint=True)
+                    # Stop on release: hold the measured pose rather than chasing the mid-swing target.
+                    hold = dict(self.last_target) if self.q_meas is None else {
+                        j: float(np.clip(self.q_meas[j], *self.guard.limits[j])) for j in ALL_JOINTS
+                    }
+                    self.hold_ticks(hold, settle_ticks, enforce_sigint=True)
             except SafeExitRequested:
                 self.interrupted = True
                 print("SIGINT received — executing safe exit...", flush=True)
@@ -556,7 +618,8 @@ def _make_arm(args: argparse.Namespace, cal: CalibrationMap, home6: Mapping[str,
               signs: Mapping[str, float] | None, dt_s: float) -> Any:
     if args.live:
         return make_robot(args.port, args.robot_id, servo_p=int(getattr(args, "servo_p", 16)))
-    return _DryRunArm(cal, home6, signs=signs, tau_s=args.fake_tau_s, dt_s=dt_s)
+    return _DryRunArm(cal, home6, signs=signs, tau_s=args.fake_tau_s, dt_s=dt_s,
+                      dead_ticks=args.fake_dead_ticks, elbow_sag=args.fake_elbow_sag)
 
 
 def _setup(
@@ -585,21 +648,31 @@ def _run_and_save(prefix: str, args: argparse.Namespace, cal: CalibrationMap, gu
                   *, settle_ticks: int = 0, on_tick: Callable[[dict[str, float]], None] | None = None) -> int:
     robot = _make_arm(args, cal, home6, signs, dt_s)
     runner = Runner(robot, cal, guard, home6, signs=signs, dt_s=dt_s, live=args.live, on_tick=on_tick)
-    faulted = False
+    faulted, fault_reason, fault_traceback = False, "", ""
     try:
         runner.run_session(run_fn, settle_ticks=settle_ticks)
-    except BaseException:
-        faulted = True
+    except BaseException as exc:
+        faulted, fault_reason, fault_traceback = True, repr(exc), traceback.format_exc()
         raise
     finally:
         arrs = runner.log_arrays()
         extra = finalize(runner, arrs)
         if len(arrs["t"]) > 0:
-            for key in ("send_ms", "read_ms", "loop_ms"):
+            for key in ("send_ms", "read_ms", "loop_ms", "dwell_ms"):
                 p50, p95, vmax = np.percentile(arrs[key], [50, 95, 100])
                 print(f"Latency {key:8s}: p50={p50:.2f}ms  p95={p95:.2f}ms  max={vmax:.2f}ms", flush=True)
+            dwell_p50 = float(np.median(arrs["dwell_ms"]))
+            dwell_min = 0.80 * max(0.0, min(0.65 * dt_s, dt_s - 0.005)) * 1000.0
+            if args.live and dwell_p50 < dwell_min:
+                print(
+                    f"WARNING: p50(dwell_ms)={dwell_p50:.2f} < {dwell_min:.1f}ms — servos get too little time "
+                    "between send_action and get_observation",
+                    file=sys.stderr,
+                    flush=True,
+                )
         out_path = Path(args.out_dir) / f"{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.npz"
-        np.savez(out_path, **arrs, **extra, fault=np.bool_(faulted), interrupted=np.bool_(runner.interrupted))
+        np.savez(out_path, **arrs, **extra, fault=np.bool_(faulted), interrupted=np.bool_(runner.interrupted),
+                 fault_reason=fault_reason, fault_traceback=fault_traceback)
         print(f"[{prefix}] Saved telemetry to {out_path}", flush=True)
     return 130 if runner.interrupted else 0
 
@@ -701,6 +774,28 @@ def run_shadow(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
     return _run_and_save("shadow", args, cal, guard, home6, signs, env._control_dt, _run, _fin)
 
 
+def _compensate_replay(
+    seq: list[dict[str, float]], guard: SafetyGuard, home6: Mapping[str, float], dt_s: float,
+    n_sub: int, lead_s: float, elbow_ff: float,
+) -> list[dict[str, float]]:
+    """Velocity-lead + elbow-lift feedforward + linear sub-step interpolation, guard-checked before motion."""
+    out: list[dict[str, float]] = []
+    q_prev, cmd_prev = dict(home6), dict(home6)
+    for q6 in seq:
+        cmd = dict(q6)
+        for j in ACTIVE_JOINTS:
+            v = q6[j] + lead_s * (q6[j] - q_prev[j]) / dt_s
+            if j == "elbow_flex":
+                v -= elbow_ff  # decreasing elbow_flex lifts the forearm
+            cmd[j] = float(np.clip(v, *guard.limits[j]))
+        for s in range(1, n_sub + 1):
+            wp = cmd if s == n_sub else {j: cmd_prev[j] + (s / n_sub) * (cmd[j] - cmd_prev[j]) for j in ALL_JOINTS}
+            guard.check_pose(wp, label="target")
+            out.append(wp)
+        q_prev, cmd_prev = q6, cmd
+    return out
+
+
 def run_replay(args: argparse.Namespace, signs: Mapping[str, float] | None) -> int:
     _cfg, cal, env, guard, home6 = _setup(args)
     actor, obs_mean, obs_std, meta = load_validated_actor(args.checkpoint, env)
@@ -719,6 +814,9 @@ def run_replay(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
     lim = len(t_list) if args.max_ticks is None else max(0, int(args.max_ticks))
     truncated = lim < len(t_list)
     seq = [q6_from_active(t4, home6) for t4 in t_list[:lim]]
+    n_sub, lead_s, elbow_ff = int(args.interp_substeps), float(args.lead_s), float(args.elbow_ff)
+    if n_sub > 1 or lead_s != 0.0 or elbow_ff != 0.0:
+        seq = _compensate_replay(seq, guard, home6, env._control_dt, n_sub, lead_s, elbow_ff)
     q_sim = np.asarray(q_list[:lim], dtype=np.float64) if lim else np.zeros((0, 4), dtype=np.float64)
     p_sim = np.asarray(p_list[:lim], dtype=np.float64) if lim else np.zeros((0, 3), dtype=np.float64)
     if args.live:
@@ -730,15 +828,16 @@ def run_replay(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
 
     def _fin(_r: Runner, arrs: dict[str, np.ndarray]) -> dict[str, Any]:
         print(
-            f"[replay] Sim rollout: steps={len(seq)} legal={int(legal)} "
+            f"[replay] Sim rollout: steps={len(q_sim)} legal={int(legal)} "
             f"pins={pins} strike={int(strike)} reason={reason}",
             flush=True,
         )
-        n = len(arrs["t"])
+        q_end = arrs["q_real"][n_sub - 1::n_sub]  # measured pose at the end of each policy step
+        n = len(q_end)
         if n > 0 and len(q_sim) >= n:
-            rms = np.sqrt(np.mean((arrs["q_real"][:n, :4] - q_sim[:n]) ** 2, axis=0))
+            rms = np.sqrt(np.mean((q_end[:, :4] - q_sim[:n]) ** 2, axis=0))
             gap = max(
-                float(np.linalg.norm(guard.fk_bounds(dict(zip(ALL_JOINTS, arrs["q_real"][k].tolist())))[2] - p_sim[k]))
+                float(np.linalg.norm(guard.fk_bounds(dict(zip(ALL_JOINTS, q_end[k].tolist())))[2] - p_sim[k]))
                 for k in range(n)
             )
             print(
@@ -752,9 +851,14 @@ def run_replay(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
             "legal_strike": np.bool_(strike),
             "credited_pins": np.int64(pins),
             "truncated": np.bool_(truncated),
+            "interp_substeps": np.int64(n_sub),
+            "lead_s": np.float64(lead_s),
+            "elbow_ff": np.float64(elbow_ff),
         }
 
-    return _run_and_save("replay", args, cal, guard, home6, signs, env._control_dt, _run, _fin, settle_ticks=20)
+    return _run_and_save(
+        "replay", args, cal, guard, home6, signs, env._control_dt / n_sub, _run, _fin, settle_ticks=20 * n_sub
+    )
 
 
 def run_tandem(args: argparse.Namespace, signs: Mapping[str, float] | None) -> int:
@@ -763,13 +867,21 @@ def run_tandem(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
     history_len = int(meta["history_len"])
     _rollout_nominal(env, guard, home6, actor, obs_mean, obs_std, args.seed, history_len=history_len)
     viewer = None
+    state: dict[str, Any] = {"steps": 0, "info": {}, "in_step": False, "runner": None, "coast_held": False}
 
-    def _sync_coast() -> None:
+    def _sync_coast(dt_s: float | None = None) -> None:
+        r = state["runner"]
+        if r is not None and not state["coast_held"]:
+            state["coast_held"] = True
+            # Stop chasing the mid-swing target; later holds and ramps start from this pose.
+            r.q_meas = hw_to_mjcf(_hold_present(r.robot), r.cal, r.signs)
+            r.guard.check_pose(r.q_meas, label="measured", limit_slack=0.15)
         if viewer is not None and viewer.is_running():
             viewer.sync()
-            time.sleep(env._control_dt)
+            if dt_s is None or dt_s > 0.0:
+                time.sleep(env._control_dt if dt_s is None else max(0.0, float(dt_s)))
 
-    twin = TwinEnv(cfg=cfg, cal=cal, on_coast_step=_sync_coast if args.gui else None)
+    twin = TwinEnv(cfg=cfg, cal=cal, on_coast_step=_sync_coast)
     wrapped_twin = _wrap_history(twin, history_len)
     obs_cur, _ = wrapped_twin.reset(seed=args.seed)
     if args.live:
@@ -777,7 +889,6 @@ def run_tandem(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
     base_obs_dim = int(twin.observation_space["actor"].shape[0])
     wrapped_obs_dim = int(wrapped_twin.observation_space["actor"].shape[0])
     obs_hist, qd_hist = [], []
-    state: dict[str, Any] = {"steps": 0, "info": {}, "in_step": False}
     if args.gui:
         import mujoco.viewer
 
@@ -785,11 +896,12 @@ def run_tandem(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
 
     def _on_tick(q_new: dict[str, float]) -> None:
         if viewer is not None and viewer.is_running() and not state["in_step"]:
-            twin.data.qpos[twin.ids.all_joint_ids] = _q6_vec(q_new)
+            twin.data.qpos[twin.model.jnt_qposadr[twin.ids.all_joint_ids]] = _q6_vec(q_new)
             mujoco.mj_kinematics(twin.model, twin.data)
             viewer.sync()
 
     def _run(r: Runner) -> None:
+        state["runner"] = r
         twin.exchange = lambda t4: active_from_q6(r.tick(q6_from_active(t4, home6), enforce_sigint=True, record=True))
         n_eps = max(1, int(args.episodes))
         ticks_rem = None if args.max_ticks is None else int(args.max_ticks)
@@ -803,12 +915,15 @@ def run_tandem(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
                     if viewer is not None and viewer.is_running():
                         viewer.sync()
                     time.sleep(min(0.05, max(0.0, delay_end - time.perf_counter())))
+                r._t_next = None
                 obs, _ = wrapped_twin.reset(seed=args.seed + ep)
+            elif args.gui:
+                obs, _ = wrapped_twin.reset(seed=args.seed)  # drop any ramp preview pose from the twin
             else:
                 obs = obs_cur
             if viewer is not None and viewer.is_running():
                 viewer.sync()
-            ep_steps, done, state["info"] = 0, False, {}
+            ep_steps, done, state["info"], state["coast_held"] = 0, False, {}, False
             while not done and (ticks_rem is None or ticks_rem > 0):
                 if viewer is not None and not viewer.is_running():
                     return
@@ -823,12 +938,14 @@ def run_tandem(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
                     state["info"] = info
                 obs_hist.append(obs["actor"].copy())
                 qd_hist.append(obs["actor"][-base_obs_dim + 4 : -base_obs_dim + 8].copy())
-                state["steps"] += 1
-                ep_steps += 1
                 if ticks_rem is not None:
                     ticks_rem -= 1
                 done = bool(term or trunc)
-                if viewer is not None and viewer.is_running():
+                # Live GUI: sync every 4th step (plus the final frame) to keep viewer cost off the control loop.
+                due = not args.live or ep_steps % 4 == 0 or done or ticks_rem == 0
+                state["steps"] += 1
+                ep_steps += 1
+                if due and viewer is not None and viewer.is_running():
                     viewer.sync()
             if n_eps > 1:
                 ep_info = state["info"]
@@ -898,6 +1015,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         sp.add_argument(
             "--fake-tau-s", type=float, default=0.05, help="Lag tau (s) for dry-run arm (match shadow t90/2.3)."
         )
+        sp.add_argument("--fake-dead-ticks", type=int, default=0, help="Dry-run arm deadtime in 20 Hz ticks.")
+        sp.add_argument(
+            "--fake-elbow-sag", type=float, default=0.0, help="Dry-run arm shortfall (rad, >=0) when the elbow lifts."
+        )
         sp.add_argument("--max-ticks", type=int, default=None, help="Limit number of run ticks.")
         sp.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Directory for saved telemetry .npz.")
         if mode in ("replay", "tandem"):
@@ -910,6 +1031,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             sp.add_argument("--reset-delay", type=float, default=2.0, help="Pause (s) between tandem episodes.")
         if mode == "replay":
             sp.add_argument("--allow-non-strike", action="store_true", help="Allow replaying a non-striking rollout.")
+            sp.add_argument(
+                "--interp-substeps", type=int, default=1,
+                help="Commands per policy step, linearly interpolated (--max-ticks still counts policy steps).",
+            )
+            sp.add_argument("--lead-s", type=float, default=0.0, help="Velocity lead feedforward time (s).")
+            sp.add_argument("--elbow-ff", type=float, default=0.0, help="Upward elbow gravity feedforward (rad).")
     return p.parse_args(argv)
 
 
@@ -923,6 +1050,18 @@ def main(argv: list[str] | None = None) -> int:
             f"Error: --joint-signs is required for --live {args.mode} after confirming signs in shadow.",
             file=sys.stderr,
         )
+        raise SystemExit(2)
+    if not 1 <= args.servo_p <= 64:
+        print(f"Error: --servo-p must be in [1, 64], got {args.servo_p}.", file=sys.stderr)
+        raise SystemExit(2)
+    if args.fake_dead_ticks < 0:
+        print(f"Error: --fake-dead-ticks must be >= 0, got {args.fake_dead_ticks}.", file=sys.stderr)
+        raise SystemExit(2)
+    if args.fake_elbow_sag < 0.0:
+        print(f"Error: --fake-elbow-sag must be >= 0, got {args.fake_elbow_sag}.", file=sys.stderr)
+        raise SystemExit(2)
+    if args.mode == "replay" and not 1 <= args.interp_substeps <= 10:
+        print(f"Error: --interp-substeps must be in [1, 10], got {args.interp_substeps}.", file=sys.stderr)
         raise SystemExit(2)
     try:
         signs = parse_joint_signs(args.joint_signs)
