@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -24,9 +25,9 @@ import train as train_ppo
 import train_ppo_history
 import train_sac
 import train_td3
-from so101_bowling import SO101BowlingEnv
+from so101_bowling import SO101BowlingEnv, load_config
 from so101_bowling.env import ACTOR_OBS_DIM, CRITIC_OBS_DIM, OBS_LAYOUT_VERSION
-from so101_bowling.policy import load_any_actor
+from so101_bowling.policy import Actor, load_any_actor
 
 
 def test_actor_history_wrapper_stacking_and_reset_padding():
@@ -530,3 +531,174 @@ def test_v4_best_score_ranks_mean_pins_and_async_spawn(tmp_path: Path, monkeypat
         envs.close()
 
 
+def _save_tiny_ppo_ckpt(path: Path, obs_dim: int, layout_version: int) -> None:
+    actor = Actor(obs_dim, 4, hidden=8)
+    torch.save(
+        {
+            "algo": "ppo",
+            "obs_layout_version": layout_version,
+            "history_len": 1,
+            "obs_dim": obs_dim,
+            "act_dim": 4,
+            "args": {"hidden": 8},
+            "actor_state_dict": actor.state_dict(),
+            "obs_mean": torch.zeros(obs_dim, dtype=torch.float32),
+            "obs_std": torch.ones(obs_dim, dtype=torch.float32),
+        },
+        path,
+    )
+
+
+def test_on_coast_step_dt_determinism_and_eval_sync(monkeypatch: pytest.MonkeyPatch):
+    base_cfg = load_config()
+    cfg_rem = replace(base_cfg, delivery=replace(base_cfg.delivery, max_steps=1, quiet_dwell_s=0.11))
+    cfg_exact = replace(base_cfg, delivery=replace(base_cfg.delivery, max_steps=1, quiet_dwell_s=0.10))
+
+    coast_dts: list[float] = []
+    env_none = SO101BowlingEnv(cfg=cfg_rem, dr=False, on_coast_step=None)
+    env_cb = SO101BowlingEnv(cfg=cfg_rem, dr=False, on_coast_step=coast_dts.append)
+    try:
+        o1, _ = env_none.reset(seed=0)
+        o2, _ = env_cb.reset(seed=0)
+        np.testing.assert_array_equal(o1["actor"], o2["actor"])
+        np.testing.assert_array_equal(o1["critic"], o2["critic"])
+
+        act = np.zeros(4, dtype=np.float32)
+        s1, r1, t1, tr1, i1 = env_none.step(act)
+        s2, r2, t2, tr2, i2 = env_cb.step(act)
+        assert t1 and not tr1
+        assert coast_dts == pytest.approx([0.0, 0.05, 0.05, 0.01])
+        assert sum(coast_dts) == pytest.approx(0.11)
+        np.testing.assert_array_equal(s1["actor"], s2["actor"])
+        np.testing.assert_array_equal(s1["critic"], s2["critic"])
+        assert r1 == r2 and t1 == t2 and tr1 == tr2 and i1 == i2
+    finally:
+        env_none.close()
+        env_cb.close()
+
+    exact_dts: list[float] = []
+    env_exact = SO101BowlingEnv(cfg=cfg_exact, dr=False, on_coast_step=exact_dts.append)
+    try:
+        env_exact.reset(seed=0)
+        _, _, term, _, _ = env_exact.step(np.zeros(4, dtype=np.float32))
+        assert term
+        assert exact_dts == pytest.approx([0.0, 0.05, 0.05])
+    finally:
+        env_exact.close()
+
+    # Verify eval.py skips duplicate post-step sync/sleep when coasting already synced.
+    import mujoco.viewer
+
+    sync_calls: list[str] = []
+    sleep_calls: list[float] = []
+
+    class _FakeViewer:
+        def is_running(self) -> bool:
+            return True
+
+        def sync(self) -> None:
+            sync_calls.append("sync")
+
+        def close(self) -> None:
+            sync_calls.append("close")
+
+    monkeypatch.setattr(mujoco.viewer, "launch_passive", lambda *_a, **_kw: _FakeViewer())
+    monkeypatch.setattr(eval_script, "load_config", lambda *_a, **_kw: cfg_rem)
+    monkeypatch.setattr(eval_script.time, "sleep", lambda dt: sleep_calls.append(float(dt)))
+
+    summary = eval_script.evaluate(
+        eval_script.parse_args(["--random", "--episodes", "1", "--gui", "--no-dr"])
+    )
+    assert summary["episodes"] == 1
+    assert sync_calls.count("sync") == len(coast_dts)
+    assert sleep_calls == pytest.approx([0.05, 0.05, 0.01])
+
+
+def test_benchmark_lag_modes_3pin_and_6pin(tmp_path: Path):
+    ws6_path = Path(__file__).resolve().parents[1] / "configs" / "workspace_hard_6pin.yaml"
+    ws3_cfg = load_config()
+    ws6_cfg = load_config(ws6_path)
+
+    for cfg in (ws3_cfg, ws6_cfg):
+        phys_env = benchmark._PhysicalLaggedArmEnv(cfg=cfg, tau_s=0.08)
+        try:
+            aids, dofs = phys_env.ids.active_actuator_ids, phys_env.ids.active_qvel_addrs
+            np.testing.assert_allclose(phys_env.model.actuator_gainprm[aids, 0], 18.5)
+            np.testing.assert_allclose(phys_env.model.actuator_biasprm[aids, 1], -18.5)
+            np.testing.assert_allclose(phys_env.model.actuator_biasprm[aids, 2], -1.35)
+            np.testing.assert_allclose(phys_env.model.dof_damping[dofs], 0.70)
+            np.testing.assert_allclose(phys_env.model.dof_frictionloss[dofs], 0.18)
+            np.testing.assert_allclose(
+                phys_env.model.actuator_forcerange[aids], np.tile([-1.47, 1.47], (len(aids), 1))
+            )
+            phys_env.reset(seed=0)
+            home_cmd = phys_env._cmd_target.copy()
+            phys_env.step(np.ones(4, dtype=np.float32))
+            # 1-tick action delay keeps step-0 ctrl target at home while _cmd_target advances.
+            np.testing.assert_allclose(phys_env._step_ctrl_target, home_cmd)
+            assert not np.allclose(phys_env._cmd_target, home_cmd)
+            assert phys_env.peak_tracking_err_rad > 0.0
+        finally:
+            phys_env.close()
+
+    ckpt3 = tmp_path / "ppo3.pt"
+    ckpt6 = tmp_path / "ppo6.pt"
+    _save_tiny_ppo_ckpt(ckpt3, ACTOR_OBS_DIM, OBS_LAYOUT_VERSION)
+    _save_tiny_ppo_ckpt(ckpt6, 53, 4)
+
+    for label, ckpt, ws_arg in (("3pin", ckpt3, None), ("6pin", ckpt6, str(ws6_path))):
+        for mode in ("physical", "kinematic"):
+            out_json = tmp_path / f"bench_{label}_{mode}.json"
+            argv = [
+                "--checkpoints", str(ckpt),
+                "--dr-episodes", "1",
+                "--nodr-episodes", "1",
+                "--lag-taus", "0.05",
+                "--lag-mode", mode,
+                "--out-json", str(out_json),
+            ]
+            if ws_arg is not None:
+                argv.extend(["--workspace-config", ws_arg])
+            benchmark.main(argv)
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            assert data["lag_mode"] == mode
+            assert "0.05" in data["results"][0]["LagStress"]
+
+
+def test_benchmark_v4_nodr_preset_sweep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    ws6_path = Path(__file__).resolve().parents[1] / "configs" / "workspace_hard_6pin.yaml"
+    ws6_cfg = load_config(ws6_path)
+    ckpt6 = tmp_path / "ppo6.pt"
+    _save_tiny_ppo_ckpt(ckpt6, 53, 4)
+
+    recorded: list[tuple[bool, str | None, dict | None]] = []
+    orig_reset = SO101BowlingEnv.reset
+
+    def spy_reset(self, *, seed=None, options=None):
+        out = orig_reset(self, seed=seed, options=options)
+        recorded.append((self.dr_enabled, self._scene_preset, options))
+        return out
+
+    monkeypatch.setattr(SO101BowlingEnv, "reset", spy_reset)
+
+    benchmark.run_benchmark(
+        [str(ckpt6)],
+        workspace_config=str(ws6_path),
+        dr_episodes=1,
+        nodr_episodes=5,
+        seed=50000,
+        lag_taus=[],
+    )
+    nodr_resets = [(p, opt) for dr_on, p, opt in recorded if not dr_on]
+    assert len(nodr_resets) == 5
+    expected = ws6_cfg.dr.scene_presets[:5]
+    assert [p for p, _ in nodr_resets] == list(expected)
+    assert [opt for _, opt in nodr_resets] == [{"preset": p} for p in expected]
+
+    # Default 3-pin workspace (empty scene_presets) keeps NoDR completely unchanged.
+    recorded.clear()
+    ckpt3 = tmp_path / "ppo3.pt"
+    _save_tiny_ppo_ckpt(ckpt3, ACTOR_OBS_DIM, OBS_LAYOUT_VERSION)
+    benchmark.run_benchmark([str(ckpt3)], dr_episodes=1, nodr_episodes=2, seed=50000, lag_taus=[])
+    nodr3 = [(p, opt) for dr_on, p, opt in recorded if not dr_on]
+    assert nodr3 == [(None, None), (None, None)]

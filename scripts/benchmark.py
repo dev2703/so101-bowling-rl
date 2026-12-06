@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 import importlib
 import json
 import math
@@ -82,6 +82,89 @@ class _LaggedArmEnv(SO101BowlingEnv):
         if self._sub <= self.substeps and end_of_step and self._q1 is not None:
             self.data.qpos[self.ids.active_qpos_addrs] = self._q1
         return snap
+
+
+class _PhysicalLaggedArmEnv(SO101BowlingEnv):
+    """SO101BowlingEnv with calibrated STS3215 actuator dynamics, 1-tick delay, and servo tau."""
+
+    STS3215_KP = 18.5
+    STS3215_KV = 1.35
+    STS3215_DAMPING = 0.70
+    STS3215_FRICTIONLOSS = 0.18
+    STS3215_FORCERANGE = (-1.47, 1.47)
+
+    def __init__(
+        self,
+        cfg: WorkspaceConfig | None = None,
+        *,
+        tau_s: float = 0.05,
+        seed: int | None = None,
+    ) -> None:
+        super().__init__(cfg=cfg, seed=seed, dr=False)
+        self.tau_s = float(tau_s)
+        if not math.isfinite(self.tau_s) or self.tau_s < 0.0:
+            raise ValueError(f"tau_s must be finite and >= 0, got {tau_s!r}")
+        self._sub = 0
+        self._step_ctrl_target = self._active_home.copy()
+        self.peak_tracking_err_rad = 0.0
+        self._apply_sts3215_dynamics()
+
+    def _apply_sts3215_dynamics(self) -> None:
+        m = self.model
+        aids, dofs = self.ids.active_actuator_ids, self.ids.active_qvel_addrs
+        m.actuator_gainprm[aids, 0] = self.STS3215_KP
+        m.actuator_biasprm[aids, 1] = -self.STS3215_KP
+        m.actuator_biasprm[aids, 2] = -self.STS3215_KV
+        m.dof_damping[dofs] = self.STS3215_DAMPING
+        m.dof_frictionloss[dofs] = self.STS3215_FRICTIONLOSS
+        m.actuator_forcerange[aids] = self.STS3215_FORCERANGE
+        self._servo_alpha = (
+            1.0 - math.exp(-self.cfg.robot.physics_dt / self.tau_s) if self.tau_s > 0.0 else 0.0
+        )
+
+    def _restore_nominal_model(self) -> None:
+        super()._restore_nominal_model()
+        self._apply_sts3215_dynamics()
+
+    def reset(self, *, seed: int | None = None, options: dict | None = None):
+        self._sub = 0
+        obs, info = super().reset(seed=seed, options=options)
+        self._action_delay = 1
+        self._dr_params[self._i_delay] = float(self._action_delay)
+        self._target_queue = deque([self._cmd_target.copy()])
+        self._lag_ctrl = self._cmd_target.copy()
+        self._step_ctrl_target = self._cmd_target.copy()
+        self.peak_tracking_err_rad = 0.0
+        obs = self._observation(self._prev_q_obs, np.zeros_like(self._prev_q_obs))
+        return obs, info
+
+    def step(self, action):
+        self._sub = 0
+        out = super().step(action)
+        err = float(np.max(np.abs(self._cmd_target - self.data.qpos[self.ids.active_qpos_addrs])))
+        if err > self.peak_tracking_err_rad:
+            self.peak_tracking_err_rad = err
+        return out
+
+    def _advance(self):
+        if self._sub < self.substeps:
+            if self._sub == 0:
+                self._step_ctrl_target = self.data.ctrl[self.ids.active_actuator_ids].copy()
+            if self._servo_alpha > 0.0:
+                self._lag_ctrl += self._servo_alpha * (self._step_ctrl_target - self._lag_ctrl)
+                self._hold(self._lag_ctrl)
+            else:
+                self._hold(self._step_ctrl_target)
+        self._sub += 1
+        return super()._advance()
+
+
+def _make_lag_env(ws_cfg: WorkspaceConfig, tau_s: float, lag_mode: str) -> SO101BowlingEnv:
+    if lag_mode == "physical":
+        return _PhysicalLaggedArmEnv(cfg=ws_cfg, tau_s=tau_s)
+    if lag_mode == "kinematic":
+        return _LaggedArmEnv(cfg=ws_cfg, tau_s=tau_s)
+    raise ValueError(f"Unsupported lag_mode {lag_mode!r}; expected 'physical' or 'kinematic'")
 
 
 def parse_lag_taus(raw: str) -> list[float]:
@@ -167,6 +250,7 @@ def _eval_env(
     *,
     episodes: int,
     seed: int,
+    presets: tuple[str, ...] = (),
 ) -> tuple[dict[str, Any], float]:
     returns: list[float] = []
     legals: list[bool] = []
@@ -179,7 +263,8 @@ def _eval_env(
     peak_err = 0.0
 
     for ep in range(episodes):
-        obs, _ = env.reset(seed=seed + ep)
+        reset_opts = {"preset": presets[ep % len(presets)]} if presets else None
+        obs, _ = env.reset(seed=seed + ep, options=reset_opts)
         done = False
         ep_ret = 0.0
         info: dict[str, Any] = {}
@@ -260,11 +345,15 @@ def run_benchmark(
     nodr_episodes: int = 20,
     seed: int = 50000,
     lag_taus: list[float] | None = None,
+    lag_mode: str = "physical",
     out_json: str | None = None,
 ) -> dict[str, Any]:
+    if lag_mode not in ("physical", "kinematic"):
+        raise ValueError(f"Unsupported lag_mode {lag_mode!r}; expected 'physical' or 'kinematic'")
     ws_cfg = load_config(workspace_config or None)
     taus = [] if lag_taus is None else lag_taus
-    can_lag = len(ws_cfg.pin.positions) == 3 and len(taus) > 0
+    can_lag = len(taus) > 0
+    nodr_presets = ws_cfg.dr.scene_presets if ws_cfg.dr.scene_presets else ()
 
     results: list[dict[str, Any]] = []
     probe_env = SO101BowlingEnv(cfg=ws_cfg, dr=False)
@@ -276,7 +365,13 @@ def run_benchmark(
             nodr_env = _wrap_for_history(SO101BowlingEnv(cfg=ws_cfg, dr=False), history_len)
             try:
                 nodr_metrics, _ = _eval_env(
-                    nodr_env, actor, obs_mean, obs_std, episodes=nodr_episodes, seed=seed
+                    nodr_env,
+                    actor,
+                    obs_mean,
+                    obs_std,
+                    episodes=nodr_episodes,
+                    seed=seed,
+                    presets=nodr_presets,
                 )
             finally:
                 nodr_env.close()
@@ -293,7 +388,7 @@ def run_benchmark(
             if can_lag:
                 lag_episodes = max(1, nodr_episodes)
                 for tau in taus:
-                    lag_env = _wrap_for_history(_LaggedArmEnv(cfg=ws_cfg, tau_s=tau), history_len)
+                    lag_env = _wrap_for_history(_make_lag_env(ws_cfg, tau, lag_mode), history_len)
                     try:
                         m, peak_err = _eval_env(
                             lag_env, actor, obs_mean, obs_std, episodes=lag_episodes, seed=seed
@@ -327,6 +422,7 @@ def run_benchmark(
         "dr_episodes": int(dr_episodes),
         "nodr_episodes": int(nodr_episodes),
         "lag_taus": [float(t) for t in taus] if can_lag else [],
+        "lag_mode": lag_mode,
         "workspace_config": workspace_config or "",
         "results": results,
     }
@@ -351,6 +447,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="0.05,0.08,0.10,0.12",
         help="Comma-separated servo lag taus in seconds, or 'none' / '' to skip.",
     )
+    p.add_argument(
+        "--lag-mode",
+        choices=["physical", "kinematic"],
+        default="physical",
+        help="Servo lag stress model: 'physical' (STS3215 actuator dynamics) or 'kinematic' (_LaggedArmEnv).",
+    )
     p.add_argument("--out-json", type=str, default=None, help="Optional path to write JSON benchmark report.")
     return p.parse_args(argv)
 
@@ -364,6 +466,7 @@ def main(argv: list[str] | None = None) -> None:
         nodr_episodes=args.nodr_episodes,
         seed=args.seed,
         lag_taus=parse_lag_taus(args.lag_taus),
+        lag_mode=args.lag_mode,
         out_json=args.out_json,
     )
 
