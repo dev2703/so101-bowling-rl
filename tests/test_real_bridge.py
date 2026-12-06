@@ -729,23 +729,41 @@ def test_npz_fault_reason_traceback_ramp_and_dwell(tmp_path: Path, monkeypatch):
 
 def test_slow_work_between_ticks_does_not_starve_dwell():
     _cfg, cal, _lim, _env, guard, home6 = _make_guard()
+
+    # Single 200 ms inter-tick spike recovers cleanly; 3 consecutive 200 ms stalls fault.
     t_now = [0.0]
     runner = run_real.Runner(MockArm(cal, home6), cal, guard, home6, live=False, clock=lambda: t_now[0])
     runner.sleep_fn = lambda s: t_now.__setitem__(0, t_now[0] + s)
     runner.connect_and_verify()
-    for _ in range(8):
-        runner.tick(home6)
-        t_now[0] += 0.2  # e.g. viewer.sync() outside tick()
+    runner.tick(home6)
+    t_now[0] += 0.2  # single viewer.sync() stall between ticks
+    runner.tick(home6)
+    runner.tick(home6)
     runner.shutdown(fault=False)
     assert runner.dwell_ms[0] == pytest.approx(50.0)
-    assert np.allclose(runner.dwell_ms[1:], 44.0)
+    assert runner.dwell_ms[2] >= 32.5 - 1e-9
 
-    # Normal periodic cadence with 2 ms sleep overshoot + 2 ms post-tick work stays locked at 20 Hz (<= 50.5 ms).
+    t_stall = [0.0]
+    r_stall = run_real.Runner(MockArm(cal, home6), cal, guard, home6, live=False, clock=lambda: t_stall[0])
+    r_stall.sleep_fn = lambda s: t_stall.__setitem__(0, t_stall[0] + s)
+    r_stall.connect_and_verify()
+    r_stall.tick(home6)
+    with pytest.raises(run_real.SafetyFault, match="overran deadline 3 times"):
+        for _ in range(4):
+            t_stall[0] += 0.2
+            r_stall.tick(home6)
+    r_stall.shutdown(fault=True)
+
+    # Normal 20 Hz bus (2 ms send + 10 ms read + 2 ms sleep overshoot + 1 ms work) stays locked <= 50.5 ms with dwell >= 32.5 ms.
     t2 = [0.0]
 
     class TimedMockArm(MockArm):
+        def send_action(self, action):
+            t2[0] += 0.002
+            return super().send_action(action)
+
         def get_observation(self):
-            t2[0] += 0.001
+            t2[0] += 0.010
             return super().get_observation()
 
     r2 = run_real.Runner(TimedMockArm(cal, home6), cal, guard, home6, dt_s=0.05, live=False, clock=lambda: t2[0])
@@ -757,26 +775,48 @@ def test_slow_work_between_ticks_does_not_starve_dwell():
     r2.shutdown(fault=False)
     periods_ms = np.diff(r2.t) * 1000.0
     assert float(np.mean(periods_ms)) <= 50.5
+    assert all(d >= 32.5 - 1e-9 for d in r2.dwell_ms)
 
-    # At 100 Hz (dt_s=0.01), a 4 ms send_action still reserves at least min_dwell (5.0 ms).
-    t3 = [0.0]
+    # Chronically overloaded 20 Hz bus (2 ms send + 25 ms read + 32.5 ms min_dwell > 50 ms) faults instead of drifting.
+    t_over = [0.0]
 
-    class SlowSendArm(MockArm):
+    class OverloadedArm(MockArm):
         def send_action(self, action):
-            t3[0] += 0.004
+            t_over[0] += 0.002
             return super().send_action(action)
 
         def get_observation(self):
-            t3[0] += 0.004
+            t_over[0] += 0.025
             return super().get_observation()
 
-    r3 = run_real.Runner(SlowSendArm(cal, home6), cal, guard, home6, dt_s=0.01, live=False, clock=lambda: t3[0])
+    r_over = run_real.Runner(OverloadedArm(cal, home6), cal, guard, home6, dt_s=0.05, live=False, clock=lambda: t_over[0])
+    r_over.sleep_fn = lambda s: t_over.__setitem__(0, t_over[0] + s)
+    r_over.connect_and_verify()
+    with pytest.raises(run_real.SafetyFault, match="overran deadline 3 times"):
+        for _ in range(12):
+            r_over.tick(home6)
+    r_over.shutdown(fault=True)
+
+    # At 100 Hz (dt_s=0.01), 2 ms send + 2 ms read preserves >= 5.0 ms min_dwell and stays locked.
+    t3 = [0.0]
+
+    class Fast100HzArm(MockArm):
+        def send_action(self, action):
+            t3[0] += 0.002
+            return super().send_action(action)
+
+        def get_observation(self):
+            t3[0] += 0.002
+            return super().get_observation()
+
+    r3 = run_real.Runner(Fast100HzArm(cal, home6), cal, guard, home6, dt_s=0.01, live=False, clock=lambda: t3[0])
     r3.sleep_fn = lambda s: t3.__setitem__(0, t3[0] + s)
     r3.connect_and_verify()
     for _ in range(6):
         r3.tick(home6)
     r3.shutdown(fault=False)
     assert all(d >= 5.0 - 1e-9 for d in r3.dwell_ms)
+    assert float(np.mean(np.diff(r3.t) * 1000.0)) <= 10.5
 
 
 @pytest.mark.parametrize("value", ["0", "65"])
@@ -891,6 +931,10 @@ def test_replay_interp_lead_and_elbow_ff(tmp_path: Path, capsys):
     with pytest.raises(SystemExit) as exc:
         run_real.main([*base, str(tmp_path / "zero"), "--interp-substeps", "0"])
     assert exc.value.code == 2
+    for bad_flag in (["--interp-substeps", "11"], ["--fake-dead-ticks", "-1"], ["--fake-elbow-sag", "-0.01"]):
+        with pytest.raises(SystemExit) as exc_bad:
+            run_real.main([*base, str(tmp_path / "bad_flag"), *bad_flag])
+        assert exc_bad.value.code == 2
 
 
 def test_dry_run_dead_ticks_and_elbow_sag(tmp_path: Path):

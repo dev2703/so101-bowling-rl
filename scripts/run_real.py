@@ -138,7 +138,7 @@ class _DryRunArm:
         hw0 = mjcf_to_hw(q0, cal, signs)
         self._hw_pos = {j: float(hw0[f"{j}.pos"]) for j in ALL_JOINTS}
         # Deadtime is given in 20 Hz ticks so it stays constant in seconds at interpolated sub-dt.
-        self._pending = deque([dict(hw0)] * max(0, round(dead_ticks * NOMINAL_DT_S / self._dt_s)))
+        self._pending = deque(dict(hw0) for _ in range(max(0, round(dead_ticks * NOMINAL_DT_S / self._dt_s))))
         self.bus = SimpleNamespace(
             is_connected=False,
             disconnect=lambda disable_torque=True: setattr(self.bus, "is_connected", False),
@@ -355,13 +355,9 @@ class Runner:
             raise SafeExitRequested("SIGINT requested")
         t_loop0 = float(self.clock())
         self._t0 = t_loop0 if self._t0 is None else self._t0
-        # Lock periodic cadence when on time; only push out by min_dwell if external work delayed tick entry.
-        min_dwell = max(0.0, min(0.88 * self.dt_s, self.dt_s - 0.005))
-        self._t_next = (
-            (t_loop0 + self.dt_s)
-            if self._t_next is None
-            else max(self._t_next + self.dt_s, t_loop0 + min_dwell)
-        )
+        # Lock periodic cadence to the += dt_s grid; reserve min_dwell before get_observation.
+        min_dwell = max(0.0, min(0.65 * self.dt_s, self.dt_s - 0.005))
+        self._t_next = (t_loop0 + self.dt_s) if self._t_next is None else (self._t_next + self.dt_s)
         self.guard.check_target(target6, self.q_meas, target_limit_slack=target_limit_slack)
         hw_cmd = mjcf_to_hw(target6, self.cal, self.signs)
         self._motion_started = True
@@ -378,16 +374,9 @@ class Runner:
             print(f"WARNING: max_relative_target clipped joints: {clipped}", file=sys.stderr, flush=True)
 
         now = float(self.clock())
-        if now > self._t_next + self.dt_s:
-            self._overruns += 1
-            self._t_next = now
-            if self._overruns >= 3:
-                raise SafetyFault(f"Control loop overran deadline {self._overruns} times in a row")
-        else:
-            self._overruns = 0
+        pre_overrun = now > self._t_next + self.dt_s
+        if not pre_overrun:
             t_wake = max(self._t_next, t_s1 + min_dwell)
-            if t_wake > self._t_next:
-                self._t_next = t_wake
             if t_wake > now:
                 self.sleep_fn(t_wake - now)
 
@@ -397,6 +386,14 @@ class Runner:
         except Exception as exc:
             raise SafetyFault(f"get_observation failed: {exc}") from exc
         t_r1 = float(self.clock())
+        if t_r1 > self._t_next + self.dt_s:
+            self._overruns += 1
+            if self._overruns >= 3:
+                raise SafetyFault(f"Control loop overran deadline {self._overruns} times in a row")
+            if pre_overrun:
+                self._t_next = t_r1
+        else:
+            self._overruns = 0
         q_new = hw_to_mjcf(obs, self.cal, self.signs)
         self.guard.check_pose(q_new, label="measured", limit_slack=0.15)
         self.q_meas, self.last_target = q_new, {j: float(target6[j]) for j in ALL_JOINTS}
@@ -665,7 +662,7 @@ def _run_and_save(prefix: str, args: argparse.Namespace, cal: CalibrationMap, gu
                 p50, p95, vmax = np.percentile(arrs[key], [50, 95, 100])
                 print(f"Latency {key:8s}: p50={p50:.2f}ms  p95={p95:.2f}ms  max={vmax:.2f}ms", flush=True)
             dwell_p50 = float(np.median(arrs["dwell_ms"]))
-            dwell_min = 0.80 * max(0.0, min(0.88 * dt_s, dt_s - 0.005)) * 1000.0
+            dwell_min = 0.80 * max(0.0, min(0.65 * dt_s, dt_s - 0.005)) * 1000.0
             if args.live and dwell_p50 < dwell_min:
                 print(
                     f"WARNING: p50(dwell_ms)={dwell_p50:.2f} < {dwell_min:.1f}ms — servos get too little time "
@@ -918,6 +915,7 @@ def run_tandem(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
                     if viewer is not None and viewer.is_running():
                         viewer.sync()
                     time.sleep(min(0.05, max(0.0, delay_end - time.perf_counter())))
+                r._t_next = None
                 obs, _ = wrapped_twin.reset(seed=args.seed + ep)
             elif args.gui:
                 obs, _ = wrapped_twin.reset(seed=args.seed)  # drop any ramp preview pose from the twin
@@ -1056,8 +1054,14 @@ def main(argv: list[str] | None = None) -> int:
     if not 1 <= args.servo_p <= 64:
         print(f"Error: --servo-p must be in [1, 64], got {args.servo_p}.", file=sys.stderr)
         raise SystemExit(2)
-    if args.mode == "replay" and args.interp_substeps < 1:
-        print(f"Error: --interp-substeps must be >= 1, got {args.interp_substeps}.", file=sys.stderr)
+    if args.fake_dead_ticks < 0:
+        print(f"Error: --fake-dead-ticks must be >= 0, got {args.fake_dead_ticks}.", file=sys.stderr)
+        raise SystemExit(2)
+    if args.fake_elbow_sag < 0.0:
+        print(f"Error: --fake-elbow-sag must be >= 0, got {args.fake_elbow_sag}.", file=sys.stderr)
+        raise SystemExit(2)
+    if args.mode == "replay" and not 1 <= args.interp_substeps <= 10:
+        print(f"Error: --interp-substeps must be in [1, 10], got {args.interp_substeps}.", file=sys.stderr)
         raise SystemExit(2)
     try:
         signs = parse_joint_signs(args.joint_signs)
