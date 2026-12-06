@@ -387,13 +387,124 @@ def test_analyze_real_npz_zero_tick_aborted_session(tmp_path: Path):
     assert out["duration_s"] == 0.0 and out["dt_median_s"] == 0.0
     assert out["fault"] is True and out["fault_reason"] == "RuntimeError('bus timeout')"
     assert out["timing_ms"] == {}
-    assert out["overall_rms_err_rad"] == 0.0 and out["overall_peak_err_rad"] == 0.0
+    # No ticks -> tracking error is unmeasured (None), not a perfect 0.0.
+    assert out["overall_rms_err_rad"] is None and out["overall_peak_err_rad"] is None
     assert out["total_stiction_stall_ticks"] == 0
     assert "sim_vs_real_rms_rad" not in out
     assert set(out["active_joints"]) == set(rs.ACTIVE_JOINTS)
     for jm in out["active_joints"].values():
         assert jm["step_count"] == 0 and jm["stiction_stall_ticks"] == 0
+        assert jm["rms_err_rad"] is None
+        assert jm["peak_err_rad"] is None
+        assert jm["mean_signed_err_rad"] is None
     json.dumps(out)  # no numpy scalars leak
+
+    report = rs.build_report(real_npz=[tmp_path / "aborted.npz"])
+    assert report["summary"]["max_real_peak_err_rad"] == 0.0
+    md = rs.render_markdown(report)
+    assert "| aborted.npz | shadow | 0 | 0.00 | YES | no | - | - | 0 | - | - |" in md
+    for j_name in rs.ACTIVE_JOINTS:
+        assert f"| aborted.npz | {j_name} | - | - | - | 0 | 0 | - | - | - | - | - | - |" in md
+    assert "0.0000" not in md
+    page = rs.render_html(report)
+    assert "<td>0</td><td>0.00</td><td>YES</td><td>-</td><td>-</td><td>0</td>" in page
+    assert "0.0000" not in page
+    # Only unmeasured sessions -> no per-joint tracking chart at all.
+    assert "Real-Robot Per-Joint Tracking Error" not in page
+
+
+def test_render_html_tracking_chart_excludes_zero_tick_sessions(tmp_path: Path):
+    arrs = _step_response_arrays()
+    measured_path = _save_npz(tmp_path / "measured.npz", **arrs)
+    aborted_path = _save_zero_tick_npz(tmp_path / "aborted.npz")
+    measured = rs.analyze_real_npz(measured_path)
+    joints = measured["active_joints"]
+    rms = [joints[j]["rms_err_rad"] for j in rs.ACTIVE_JOINTS]
+    peak = [joints[j]["peak_err_rad"] for j in rs.ACTIVE_JOINTS]
+    assert all(v > 0.0 for v in rms)
+
+    def chart(rms_vals: list[float]) -> str:
+        return rs._svg_bar_chart(
+            "Real-Robot Per-Joint Tracking Error",
+            list(rs.ACTIVE_JOINTS),
+            [("Mean RMS (rad)", rms_vals), ("Max Peak (rad)", peak)],
+            y_label="Error (rad)",
+        )
+
+    mixed = rs.build_report(real_npz=[measured_path, aborted_path])
+    assert mixed["summary"]["max_real_peak_err_rad"] == pytest.approx(measured["overall_peak_err_rad"])
+    page = rs.render_html(mixed)
+    assert page.count("Real-Robot Per-Joint Tracking Error") == 1
+    assert chart(rms) in page
+    assert chart([v / 2.0 for v in rms]) not in page  # not diluted by the 0-tick session
+
+
+_STEP_KEYS = (
+    "median_t90_s",
+    "median_tau_s",
+    "pos_dir_steady_err_rad",
+    "neg_dir_steady_err_rad",
+    "reversal_lost_motion_rad",
+)
+
+
+def _hold_trace(levels: list[float], hold: int, q_of_k) -> tuple[np.ndarray, np.ndarray]:
+    """Target steps through `levels` (first one held 10 ticks); q follows q_of_k(q_prev, level, k) per hold."""
+    tgt = np.concatenate([np.full(10, levels[0])] + [np.full(hold, lv) for lv in levels[1:]])
+    q = np.full(len(tgt), levels[0])
+    q_prev = levels[0]
+    for s_idx, lv in enumerate(levels[1:]):
+        s0 = 10 + s_idx * hold
+        q[s0 : s0 + hold] = [q_of_k(q_prev, lv, k) for k in range(hold)]
+        q_prev = float(q[s0 + hold - 1])
+    return tgt, q
+
+
+def test_analyze_joint_steps_ignores_short_and_unsettled_holds():
+    levels = [0.0, 0.2, 0.0, 0.2, 0.0]
+
+    # 4-tick holds that settle quickly (with a 0.01 rad offset that would read as backlash).
+    def fast(q_prev: float, lv: float, k: int) -> float:
+        q_ss = lv - 0.01 * np.sign(lv - q_prev)
+        return q_ss + (q_prev - q_ss) * math.exp(-(k + 1) * DT / 0.02)
+
+    tgt, q = _hold_trace(levels, 4, fast)
+    short = rs._analyze_joint_steps(tgt, q, np.arange(len(tgt)) * DT, dt_fallback=DT, step_thresh_rad=0.03)
+    assert short["step_count"] == 0
+    for k in _STEP_KEYS:
+        assert short.get(k) is None, k
+
+    # 12-tick holds where q is still ramping 0.012 rad/tick at the end of every hold.
+    def ramp(q_prev: float, lv: float, k: int) -> float:
+        return q_prev + 0.012 * (k + 1) * np.sign(lv - q_prev)
+
+    tgt, q = _hold_trace(levels, 12, ramp)
+    unsettled = rs._analyze_joint_steps(tgt, q, np.arange(len(tgt)) * DT, dt_fallback=DT, step_thresh_rad=0.03)
+    assert unsettled["step_count"] == 4
+    for k in _STEP_KEYS:
+        assert unsettled[k] is None, k
+
+
+def test_analyze_joint_steps_subtracts_dead_tick_using_sample_clock():
+    hold0, seg, gap = 10, 30, 0.25
+    n = hold0 + seg
+    tgt = np.zeros(n)
+    tgt[hold0:] = 0.2
+    k = np.arange(seg, dtype=np.float64)
+    q = np.zeros(n)
+    q[hold0:] = 0.2 * (1.0 - np.exp(-k * DT / TAU))  # tick hold0 still reads 0 (1 dead tick)
+
+    # 20 Hz everywhere except a 0.25 s stall on the dead tick (e.g. a slow bus read).
+    t = np.arange(n, dtype=np.float64) * DT
+    t[hold0:] = t[hold0 - 1] + gap + k * DT
+
+    out = rs._analyze_joint_steps(tgt, q, t, dt_fallback=DT, step_thresh_rad=0.03)
+    assert out["step_count"] == 1
+    assert out["median_dead_ticks"] == 1.0
+    assert out["median_t90_s"] == pytest.approx(gap + TAU * math.log(10.0), rel=0.05)
+    # Deadtime is measured on the sample clock (0.25 s), not dead * dt (0.05 s).
+    assert out["median_tau_s"] == pytest.approx(TAU, rel=0.10)
+    assert out["pos_dir_steady_err_rad"] == pytest.approx(0.0, abs=1e-4)
 
 
 # ---------------------------------------------------------------------------------------
@@ -472,10 +583,11 @@ def test_eval_env_aggregates_hw_metrics_and_buckets():
         env, _StubActor(), None, None, episodes=3, seed=100, presets=("a", "b"), start_poses=("p1", "p2", "p3"),
     )
 
+    # Presets + poses: one cycle sweeps every pose with the same preset and seed.
     assert env.reset_calls == [
         (100, {"preset": "a", "start_pose": "p1"}),
-        (101, {"preset": "b", "start_pose": "p2"}),
-        (102, {"preset": "a", "start_pose": "p3"}),
+        (100, {"preset": "a", "start_pose": "p2"}),
+        (100, {"preset": "a", "start_pose": "p3"}),
     ]
     hw = metrics["hw_metrics"]
     assert set(hw) == HW_AGG_KEYS
@@ -494,10 +606,11 @@ def test_eval_env_aggregates_hw_metrics_and_buckets():
     assert peak == pytest.approx(0.30)
 
     # info['hw_metrics'] preset/start_pose tags win over reset options.
-    assert set(metrics["by_preset"]) == {"from_env", "b", "a"}
+    assert set(metrics["by_preset"]) == {"from_env", "a"}
     assert metrics["by_preset"]["from_env"] == {
         "episodes": 1, "legal_rate": 1.0, "hit_rate": 1.0, "strike_rate": 1.0, "mean_pins": 3.0, "mean_return": 3.0,
     }
+    assert metrics["by_preset"]["a"]["episodes"] == 2
     assert set(metrics["by_start_pose"]) == {"pan_left", "p2", "p3"}
     assert metrics["by_start_pose"]["p3"]["legal_rate"] == 0.0
     assert metrics["by_start_pose"]["p3"]["mean_return"] == -1.0
@@ -507,6 +620,28 @@ def test_eval_env_aggregates_hw_metrics_and_buckets():
     assert metrics["strike_rate"] == pytest.approx(1 / 3)
     assert metrics["mean_pins"] == pytest.approx(4 / 3)
     json.dumps(metrics)
+
+
+def test_eval_env_pairs_every_pose_with_every_preset_across_cycles():
+    infos = [_ep_info(True, 1, False, _hw(0.1, 0, 0, 0, 0, 0, 0)) for _ in range(6)]
+    env = _StubEnv(infos, rewards=[0.0] * 6)
+    metrics, _ = benchmark._eval_env(
+        env, _StubActor(), None, None, episodes=6, seed=100, presets=("a", "b"), start_poses=("p1", "p2", "p3"),
+    )
+    assert env.reset_calls == [
+        (100, {"preset": "a", "start_pose": "p1"}),
+        (100, {"preset": "a", "start_pose": "p2"}),
+        (100, {"preset": "a", "start_pose": "p3"}),
+        (101, {"preset": "b", "start_pose": "p1"}),
+        (101, {"preset": "b", "start_pose": "p2"}),
+        (101, {"preset": "b", "start_pose": "p3"}),
+    ]
+    # Every pose sees both presets, each with the same seed as every other pose.
+    for pose in ("p1", "p2", "p3"):
+        seen = sorted((opts["preset"], seed) for seed, opts in env.reset_calls if opts["start_pose"] == pose)
+        assert seen == [("a", 100), ("b", 101)]
+    assert {k: v["episodes"] for k, v in metrics["by_preset"].items()} == {"a": 3, "b": 3}
+    assert {k: v["episodes"] for k, v in metrics["by_start_pose"].items()} == {"p1": 2, "p2": 2, "p3": 2}
 
 
 def test_eval_env_buckets_aggregate_repeated_names():
@@ -583,15 +718,9 @@ def _save_tiny_ckpt(path: Path, ws: Path) -> None:
     )
 
 
-@pytest.fixture(scope="module")
-def bench6(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    """One real 6-pin benchmark run with eval_start_poses=True and a single lag tau."""
-    root = tmp_path_factory.mktemp("bench6")
-    ckpt = root / "tiny6.pt"
-    _save_tiny_ckpt(ckpt, WS_6PIN)
-    out_json = root / "bench_new.json"
-
-    recorded: list[tuple[str, dict | None]] = []
+def _run_benchmark_spied(**kwargs: Any) -> tuple[dict[str, Any], list[tuple[str, int | None, dict | None]]]:
+    """run_benchmark with every env reset recorded as (kind, seed, options)."""
+    recorded: list[tuple[str, int | None, dict | None]] = []
     orig_reset = SO101BowlingEnv.reset
 
     def spy_reset(self, *, seed=None, options=None):
@@ -601,20 +730,31 @@ def bench6(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
             kind = "pose"
         else:
             kind = "dr" if self.dr_enabled else "nodr"
-        recorded.append((kind, options))
+        recorded.append((kind, seed, options))
         return orig_reset(self, seed=seed, options=options)
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(SO101BowlingEnv, "reset", spy_reset)
-        report = benchmark.run_benchmark(
-            [str(ckpt)],
-            workspace_config=str(WS_6PIN),
-            dr_episodes=2,
-            nodr_episodes=2,
-            lag_taus=[0.05],
-            out_json=str(out_json),
-            eval_start_poses=True,
-        )
+        report = benchmark.run_benchmark(**kwargs)
+    return report, recorded
+
+
+@pytest.fixture(scope="module")
+def bench6(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    """One real 6-pin benchmark run with eval_start_poses=True and a single lag tau."""
+    root = tmp_path_factory.mktemp("bench6")
+    ckpt = root / "tiny6.pt"
+    _save_tiny_ckpt(ckpt, WS_6PIN)
+    out_json = root / "bench_new.json"
+    report, recorded = _run_benchmark_spied(
+        checkpoints=[str(ckpt)],
+        workspace_config=str(WS_6PIN),
+        dr_episodes=2,
+        nodr_episodes=2,
+        lag_taus=[0.05],
+        out_json=str(out_json),
+        eval_start_poses=True,
+    )
     return {"report": report, "recorded": recorded, "out_json": out_json, "cfg": load_config(WS_6PIN)}
 
 
@@ -624,18 +764,19 @@ def test_run_benchmark_start_poses_lag_presets_and_hw_metrics(bench6: dict[str, 
     poses = list(cfg.dr.start_pose_presets)
     assert len(poses) == 6 and len(presets) >= 6
 
-    lag_opts = [opt for kind, opt in recorded if kind == "lag"]
+    lag_opts = [opt for kind, _, opt in recorded if kind == "lag"]
     assert lag_opts == [{"preset": p} for p in presets[:2]]
 
-    pose_opts = [opt for kind, opt in recorded if kind == "pose"]
-    assert pose_opts == [{"preset": presets[i], "start_pose": poses[i]} for i in range(6)]
+    # nodr_episodes=2 < 6 poses -> one cycle: every pose with presets[0] on the same seed.
+    pose_calls = [(seed, opt) for kind, seed, opt in recorded if kind == "pose"]
+    assert pose_calls == [(50000, {"preset": presets[0], "start_pose": poses[i]}) for i in range(6)]
 
     (entry,) = report["results"]
     sp = entry["StartPoses"]
     assert sp["episodes"] == 6
     assert set(sp["by_start_pose"]) == set(poses)
     assert all(v["episodes"] == 1 for v in sp["by_start_pose"].values())
-    assert set(sp["by_preset"]) == set(presets[:6])
+    assert set(sp["by_preset"]) == {presets[0]}
 
     lag = entry["LagStress"]["0.05"]
     assert lag["tau"] == pytest.approx(0.05)
@@ -648,6 +789,35 @@ def test_run_benchmark_start_poses_lag_presets_and_hw_metrics(bench6: dict[str, 
 
     on_disk = json.loads(bench6["out_json"].read_text(encoding="utf-8"))
     assert on_disk["results"][0]["StartPoses"]["by_start_pose"].keys() == sp["by_start_pose"].keys()
+
+
+def test_run_benchmark_start_poses_round_up_to_full_cycles(tmp_path: Path):
+    ckpt = tmp_path / "tiny6.pt"
+    _save_tiny_ckpt(ckpt, WS_6PIN)
+    cfg = load_config(WS_6PIN)
+    presets = list(cfg.dr.scene_presets)
+    poses = list(cfg.dr.start_pose_presets)
+    assert len(poses) == 6 and len(presets) >= 2
+
+    report, recorded = _run_benchmark_spied(
+        checkpoints=[str(ckpt)],
+        workspace_config=str(WS_6PIN),
+        dr_episodes=1,
+        nodr_episodes=7,
+        lag_taus=[],
+        eval_start_poses=True,
+    )
+    # 6 * ceil(7 / 6) = 12 episodes: two full cycles over the poses.
+    pose_calls = [(seed, opt) for kind, seed, opt in recorded if kind == "pose"]
+    assert len(pose_calls) == 12
+    for pose in poses:
+        seen = [(seed, opt["preset"]) for seed, opt in pose_calls if opt["start_pose"] == pose]
+        assert seen == [(50000, presets[0]), (50001, presets[1])], pose
+
+    sp = report["results"][0]["StartPoses"]
+    assert sp["episodes"] == 12
+    assert {k: v["episodes"] for k, v in sp["by_start_pose"].items()} == {p: 2 for p in poses}
+    assert {k: v["episodes"] for k, v in sp["by_preset"].items()} == {presets[0]: 6, presets[1]: 6}
 
 
 def test_run_benchmark_default_has_no_start_poses(tmp_path: Path):
@@ -715,6 +885,17 @@ def test_format_markdown_new_and_legacy_tables(bench6: dict[str, Any]):
     assert "| legacy.pt | 0.08 |" in legacy_md
 
 
+def test_format_markdown_partial_hw_metrics_defaults_missing_to_zero():
+    partial = _legacy_result("runs/partial.pt")
+    partial["DR_heldout"] = dict(
+        partial["DR_heldout"],
+        hw_metrics={"mean_peak_tracking_err_rad": 0.5, "mean_max_elbow_sag_rad": 0.042},
+    )
+    md = benchmark._format_markdown([partial], [0.08])  # must not raise KeyError
+    hw_section = md.split("### Hardware Diagnostics (DR)")[1]
+    assert "| partial.pt | 0.500 | 0.000 | 0.0 | 0.0000 | 0.0 | 0.042 | 0.000 |" in hw_section
+
+
 # ---------------------------------------------------------------------------------------
 # load_benchmark_reports / build_report / render_markdown / render_html / CLI main
 # ---------------------------------------------------------------------------------------
@@ -769,6 +950,26 @@ def test_build_and_render_legacy_only_report(tmp_path: Path):
     assert "## Training Runs" not in md and "## Real-Robot Telemetry" not in md
     page = rs.render_html(report)
     assert "&lt;b&gt;&amp;ckpt.pt" in page and "<b>&ckpt" not in page
+
+
+def test_render_html_escapes_script_injection_in_every_field(tmp_path: Path):
+    xss = "<script>alert(1)</script>"
+    # Path(...).name drops anything before a "/", so filename-derived fields get "<script>" without the closer.
+    result = _legacy_result(f"runs/{xss.replace('/', '')}.pt")
+    result["algo"] = xss
+    result["history_len"] = xss
+    bench = _write(tmp_path / "bench.json", json.dumps({"results": [result], "lag_taus": [0.08]}))
+    arrs = _step_response_arrays()
+    session = _save_npz(tmp_path / "<script>alert(1).npz", **arrs, fault=np.bool_(False))
+
+    report = rs.build_report(bench_jsons=[bench], real_npz=[session])
+    assert report["real_sessions"][0]["name"] == "<script>alert(1).npz"
+    page = rs.render_html(report)
+    assert "<script" not in page and "</script>" not in page
+    assert "<td>&lt;script&gt;alert(1)&lt;/script&gt;</td>" in page  # algo and history_len cells
+    assert page.count("<td>&lt;script&gt;alert(1)&lt;/script&gt;</td>") == 2
+    assert "&lt;script&gt;alert(1)&lt;script&gt;.pt" in page  # checkpoint name
+    assert "<td>&lt;script&gt;alert(1).npz</td>" in page  # session name
 
 
 def test_render_empty_report():
