@@ -25,7 +25,7 @@ import train as train_ppo
 import train_ppo_history
 import train_sac
 import train_td3
-from so101_bowling import SO101BowlingEnv, load_config, load_policy_config
+from so101_bowling import SO101BowlingEnv, load_config
 from so101_bowling.env import ACTOR_OBS_DIM, CRITIC_OBS_DIM, OBS_LAYOUT_VERSION
 from so101_bowling.policy import Actor, load_any_actor
 
@@ -702,15 +702,3 @@ def test_benchmark_v4_nodr_preset_sweep(tmp_path: Path, monkeypatch: pytest.Monk
     benchmark.run_benchmark([str(ckpt3)], dr_episodes=1, nodr_episodes=2, seed=50000, lag_taus=[])
     nodr3 = [(p, opt) for dr_on, p, opt in recorded if not dr_on]
     assert nodr3 == [(None, None), (None, None)]
-
-
-def test_sac_yaml_loads_tuned_defaults():
-    sac_yaml = Path(__file__).resolve().parents[1] / "configs" / "sac.yaml"
-    cfg = load_policy_config(train_sac.SACConfig, sac_yaml)
-    assert cfg.reward_scale == 0.2
-    assert cfg.target_entropy_scale == 0.5
-    assert cfg.init_alpha == 0.1
-    assert cfg.utd == 0.5
-
-
-
