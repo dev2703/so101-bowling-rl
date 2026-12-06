@@ -6,7 +6,6 @@ import argparse
 from collections import deque
 from collections.abc import Callable, Mapping
 from datetime import datetime
-import importlib.util
 import math
 from pathlib import Path
 import signal
@@ -27,7 +26,7 @@ from so101_bowling.config import (
     hw_to_mjcf, intersect_joint_limits, load_calibration, load_config, mjcf_to_hw,
 )
 from so101_bowling.env import SO101BowlingEnv
-from so101_bowling.policy import load_any_actor
+from so101_bowling.policy import ActorHistoryWrapper, load_any_actor
 from so101_bowling.scorer import DeliveryPhase
 
 # Bare joint keys + floats required by lerobot ensure_safe_goal_position().
@@ -525,20 +524,6 @@ class Runner:
 def _wrap_history(env: Any, history_len: int) -> Any:
     if history_len <= 1:
         return env
-    try:
-        from scripts.train_ppo_history import ActorHistoryWrapper
-    except ImportError:
-        try:
-            from train_ppo_history import ActorHistoryWrapper
-        except ImportError:
-            mod_path = Path(__file__).resolve().parent / "train_ppo_history.py"
-            spec = importlib.util.spec_from_file_location("train_ppo_history", mod_path)
-            if spec is None or spec.loader is None:
-                raise ImportError(f"Cannot load ActorHistoryWrapper from {mod_path}")
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules["train_ppo_history"] = mod
-            spec.loader.exec_module(mod)
-            ActorHistoryWrapper = mod.ActorHistoryWrapper
     return ActorHistoryWrapper(env, history_len=history_len)
 
 

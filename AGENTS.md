@@ -1,13 +1,10 @@
 # Project Engineering & Multi-Model Routing Rules
 
 ## Repo Commands (Run Before Finishing Any Task)
-- Install: `pnpm install --frozen-lockfile`
-- Typecheck: `pnpm typecheck`
-- Lint: `pnpm lint`
-- Test: `pnpm test`
+- Install: `uv sync --extra dev`
+- Test: `uv run pytest -m "not hardware"` (or `uv run --extra dev pytest -m "not hardware"` in fresh worktrees without `.venv`)
 
 ## Architecture & Conventions
-- Read `docs/architecture.md` before changing cross-module interfaces.
 - Never commit `.t3/`, scratch plans, or temporary research notes.
 
 ## T3 Code Tiered Delegation Policy
@@ -18,15 +15,15 @@ When acting as the **Orchestrator** (top-level thread on Gemini 4 Neon):
 4. **Keep delegated briefs under 1,500 tokens.** Delegated children do not inherit parent history—include exact file paths, constraints, and expected test output in the task prompt.
 
 ### Model Routing Table
-- **Principal Advisor (`<CLAUDE_INSTANCE_ID>` / `<OPUS_5_5_MODEL_ID>`):**
+- **Principal Advisor (`claudeAgent` / `claude-opus-5-5`):**
   Escalate ONLY for high-risk architecture decisions, database schema sign-off, concurrency/race conditions, or after a builder fails twice. Pass a tight, self-contained brief and wait for the answer.
-- **High-Volume Builder (`<ANTIGRAVITY_INSTANCE_ID>` / `<HYDROGEN_MODEL_ID>`):**
+- **High-Volume Builder (`antigravity` / `gemini-4-hydrogen`):**
   Delegate scaffolding, boilerplate, broad multi-file refactors, and test-fix loops.
-- **Surgical Builder (`<CLAUDE_INSTANCE_ID>` / `<SONNET_5_5_MODEL_ID>`):**
+- **Surgical Builder (`claudeAgent` / `claude-sonnet-5-5`):**
   Delegate complex core business logic, state machines, and subtle bug fixes.
-- **Fast Mechanical Edits (`<CURSOR_INSTANCE_ID>` / `<COMPOSER_2_5_MODEL_ID>`):**
-  Delegate trivial mechanical renames or repetitive boilerplate when Cursor quota is preferred.
-- **Adversarial PR Reviewer (`<CURSOR_INSTANCE_ID>` / `<GROK_4_7_MODEL_ID>`):**
+- **Fast Recon / Mechanical Edits (`claudeAgent` / `claude-haiku-5-5`):**
+  Delegate quick codebase recon, trivial mechanical renames, or repetitive boilerplate.
+- **Adversarial PR Reviewer (`cursor` / `grok-4.7`):**
   Delegate final review of every worktree diff before merge. Never let the same model family that wrote a feature be its sole reviewer.
 
 ## Quota & Fallback Protocol (T3 Code)

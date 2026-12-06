@@ -9,12 +9,7 @@ import time
 import numpy as np
 
 from so101_bowling import SO101BowlingEnv, load_config
-from so101_bowling.policy import load_any_actor
-
-try:
-    from scripts.train_ppo_history import ActorHistoryWrapper
-except ImportError:
-    from train_ppo_history import ActorHistoryWrapper
+from so101_bowling.policy import ActorHistoryWrapper, load_any_actor
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

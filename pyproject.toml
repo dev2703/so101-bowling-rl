@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "so101-bowling-rl"
 version = "0.1.0"
-description = "MuJoCo reinforcement learning environment for SO-101 3-pin tabletop bowling"
+description = "MuJoCo reinforcement learning environment for SO-101 1-6 pin tabletop bowling"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -30,3 +30,4 @@ packages = ["src/so101_bowling"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = ["hardware: tests requiring physical SO-101 hardware"]

@@ -10,54 +10,13 @@ from pathlib import Path
 from time import perf_counter
 
 import gymnasium as gym
-from gymnasium import spaces
 import numpy as np
 import torch
 import torch.nn as nn
 
 from so101_bowling import SO101BowlingEnv, load_config, parse_policy_cli
 from so101_bowling.env import OBS_LAYOUT_VERSION
-from so101_bowling.policy import ActorCritic, RunningObsNorm, load_resume_checkpoint
-
-
-class ActorHistoryWrapper(gym.Wrapper):
-    """Stack the last `history_len` actor observations while passing critic obs through unstacked."""
-
-    def __init__(self, env: gym.Env, history_len: int = 4) -> None:
-        super().__init__(env)
-        if history_len < 1:
-            raise ValueError(f"history_len must be >= 1, got {history_len}")
-        if not isinstance(env.observation_space, spaces.Dict):
-            raise TypeError(f"Expected Dict observation space, got {type(env.observation_space).__name__}")
-        actor_space = env.observation_space["actor"]
-        critic_space = env.observation_space["critic"]
-        self.history_len = int(history_len)
-        self.base_actor_dim = int(actor_space.shape[0])
-        self.obs_layout_version = getattr(env, "obs_layout_version", OBS_LAYOUT_VERSION)
-        low = np.tile(actor_space.low, self.history_len).astype(np.float32)
-        high = np.tile(actor_space.high, self.history_len).astype(np.float32)
-        self.observation_space = spaces.Dict({
-            "actor": spaces.Box(low=low, high=high, shape=(self.history_len * self.base_actor_dim,), dtype=np.float32),
-            "critic": critic_space,
-        })
-        self._frames: deque[np.ndarray] = deque(maxlen=self.history_len)
-
-    def _pack_obs(self, obs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-        stacked = np.concatenate(list(self._frames), axis=0).astype(np.float32)
-        return {"actor": stacked, "critic": obs["critic"]}
-
-    def reset(self, *, seed: int | None = None, options: dict | None = None):
-        obs, info = self.env.reset(seed=seed, options=options)
-        self._frames.clear()
-        frame = np.asarray(obs["actor"], dtype=np.float32).copy()
-        for _ in range(self.history_len):
-            self._frames.append(frame.copy())
-        return self._pack_obs(obs), info
-
-    def step(self, action):
-        obs, reward, terminated, truncated, info = self.env.step(action)
-        self._frames.append(np.asarray(obs["actor"], dtype=np.float32).copy())
-        return self._pack_obs(obs), reward, terminated, truncated, info
+from so101_bowling.policy import ActorCritic, ActorHistoryWrapper, RunningObsNorm, load_resume_checkpoint
 
 
 @dataclass(frozen=True)

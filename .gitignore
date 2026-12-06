@@ -12,3 +12,4 @@ videos/
 *.egg-info/
 dist/
 build/
+.t3/
