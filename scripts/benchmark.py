@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 import json
 import math
 from pathlib import Path
@@ -14,7 +14,7 @@ import numpy as np
 
 from so101_bowling import SO101BowlingEnv, load_config
 from so101_bowling.config import WorkspaceConfig
-from so101_bowling.env import OBS_LAYOUT_VERSION
+from so101_bowling.env import OBS_LAYOUT_VERSION, START_POSE_PRESETS
 from so101_bowling.policy import ActorHistoryWrapper, load_any_actor
 from so101_bowling.scorer import DeliveryPhase
 
@@ -211,6 +211,40 @@ def _wrap_for_history(env: SO101BowlingEnv, history_len: int) -> gym.Env:
     return ActorHistoryWrapper(env, history_len=history_len) if history_len > 1 else env
 
 
+def _summarize_buckets(
+    buckets: dict[str, list[tuple[bool, bool, bool, int, float]]],
+) -> dict[str, dict[str, Any]]:
+    """Summarize per-preset or per-start-pose episode tuples into metric dicts."""
+    return {
+        name: {
+            "episodes": len(rows),
+            "legal_rate": float(np.mean([r[0] for r in rows])),
+            "hit_rate": float(np.mean([r[1] for r in rows])),
+            "strike_rate": float(np.mean([r[2] for r in rows])),
+            "mean_pins": float(np.mean([r[3] for r in rows])),
+            "mean_return": float(np.mean([r[4] for r in rows])),
+        }
+        for name, rows in buckets.items()
+    }
+
+
+def _aggregate_hw_metrics(hw_list: list[dict[str, Any]]) -> dict[str, float]:
+    """Aggregate episode-level ``info['hw_metrics']`` dicts across evaluation episodes."""
+    if not hw_list:
+        return {}
+    return {
+        "mean_peak_tracking_err_rad": float(np.mean([h.get("peak_tracking_err_rad", 0.0) for h in hw_list])),
+        "max_peak_tracking_err_rad": float(np.max([h.get("peak_tracking_err_rad", 0.0) for h in hw_list])),
+        "mean_rms_tracking_err_rad": float(np.mean([h.get("rms_tracking_err_rad", 0.0) for h in hw_list])),
+        "mean_backlash_deadband_ticks": float(np.mean([h.get("backlash_deadband_ticks", 0.0) for h in hw_list])),
+        "mean_backlash_lost_motion_rad": float(np.mean([h.get("backlash_lost_motion_rad", 0.0) for h in hw_list])),
+        "mean_stiction_stall_ticks": float(np.mean([h.get("stiction_stall_ticks", 0.0) for h in hw_list])),
+        "mean_max_elbow_sag_rad": float(np.mean([h.get("max_elbow_sag_rad", 0.0) for h in hw_list])),
+        "max_elbow_sag_rad": float(np.max([h.get("max_elbow_sag_rad", 0.0) for h in hw_list])),
+        "mean_action_saturation_rate": float(np.mean([h.get("action_saturation_rate", 0.0) for h in hw_list])),
+    }
+
+
 def _eval_env(
     env: gym.Env,
     actor: Any,
@@ -220,6 +254,7 @@ def _eval_env(
     episodes: int,
     seed: int,
     presets: tuple[str, ...] = (),
+    start_poses: tuple[str, ...] = (),
 ) -> tuple[dict[str, Any], float]:
     returns: list[float] = []
     legals: list[bool] = []
@@ -229,11 +264,18 @@ def _eval_env(
     legal_speeds: list[float] = []
     legal_angles_deg: list[float] = []
     reasons: Counter[str] = Counter()
+    hw_list: list[dict[str, Any]] = []
+    preset_buckets: dict[str, list[tuple[bool, bool, bool, int, float]]] = defaultdict(list)
+    pose_buckets: dict[str, list[tuple[bool, bool, bool, int, float]]] = defaultdict(list)
     peak_err = 0.0
 
     for ep in range(episodes):
-        reset_opts = {"preset": presets[ep % len(presets)]} if presets else None
-        obs, _ = env.reset(seed=seed + ep, options=reset_opts)
+        reset_opts: dict[str, str] = {}
+        if presets:
+            reset_opts["preset"] = presets[ep % len(presets)]
+        if start_poses:
+            reset_opts["start_pose"] = start_poses[ep % len(start_poses)]
+        obs, _ = env.reset(seed=seed + ep, options=reset_opts or None)
         done = False
         ep_ret = 0.0
         info: dict[str, Any] = {}
@@ -256,11 +298,26 @@ def _eval_env(
             outcome = info.get("outcome", {})
             legal_speeds.append(float(outcome.get("launch_speed", 0.0)))
             legal_angles_deg.append(math.degrees(abs(float(outcome.get("launch_angle_err_rad", 0.0)))))
+
+        hw = info.get("hw_metrics")
+        hw_dict = hw if isinstance(hw, dict) else {}
+        if hw_dict:
+            hw_list.append(hw_dict)
         unwrapped = env.unwrapped
         if hasattr(unwrapped, "peak_tracking_err_rad"):
             peak_err = max(peak_err, float(unwrapped.peak_tracking_err_rad))
+        elif "peak_tracking_err_rad" in hw_dict:
+            peak_err = max(peak_err, float(hw_dict["peak_tracking_err_rad"]))
 
-    metrics = {
+        ep_row = (legal, credited > 0, strike, credited, ep_ret)
+        preset_name = hw_dict.get("preset") or reset_opts.get("preset")
+        if preset_name:
+            preset_buckets[str(preset_name)].append(ep_row)
+        pose_name = hw_dict.get("start_pose") or reset_opts.get("start_pose")
+        if pose_name:
+            pose_buckets[str(pose_name)].append(ep_row)
+
+    metrics: dict[str, Any] = {
         "episodes": int(episodes),
         "legal_rate": float(np.mean(legals)) if legals else 0.0,
         "hit_rate": float(np.mean(hits)) if hits else 0.0,
@@ -270,7 +327,11 @@ def _eval_env(
         "median_launch_speed": float(np.median(legal_speeds)) if legal_speeds else 0.0,
         "median_angle_deg": float(np.median(legal_angles_deg)) if legal_angles_deg else 0.0,
         "end_reasons": dict(reasons),
+        "by_preset": _summarize_buckets(preset_buckets),
+        "by_start_pose": _summarize_buckets(pose_buckets),
     }
+    if hw_list:
+        metrics["hw_metrics"] = _aggregate_hw_metrics(hw_list)
     return metrics, peak_err
 
 
@@ -303,6 +364,45 @@ def _format_markdown(results: list[dict[str, Any]], lag_taus: list[float]) -> st
                     f"| {name} | {tau_key} | {m['legal']:.2f} | {m['pins']:.2f} | "
                     f"{m['strike']:.2f} | {m['peak_tracking_err_rad']:.3f} |"
                 )
+    if any(r.get("DR_heldout", {}).get("hw_metrics") for r in results):
+        lines.extend([
+            "",
+            "### Hardware Diagnostics (DR)",
+            "| Checkpoint | Peak Err | RMS Err | Lash Ticks | Lost Motion | Stall Ticks | Max Sag | Sat Rate |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for r in results:
+            hw = r.get("DR_heldout", {}).get("hw_metrics")
+            if not hw:
+                continue
+            name = Path(r["checkpoint"]).name
+            lines.append(
+                f"| {name} | {hw['mean_peak_tracking_err_rad']:.3f} | "
+                f"{hw['mean_rms_tracking_err_rad']:.3f} | "
+                f"{hw['mean_backlash_deadband_ticks']:.1f} | "
+                f"{hw['mean_backlash_lost_motion_rad']:.4f} | "
+                f"{hw['mean_stiction_stall_ticks']:.1f} | "
+                f"{hw['mean_max_elbow_sag_rad']:.3f} | "
+                f"{hw['mean_action_saturation_rate']:.3f} |"
+            )
+    if any("StartPoses" in r and r["StartPoses"] for r in results):
+        lines.extend([
+            "",
+            "### Start-Pose Breakdown",
+            "| Checkpoint | Start Pose | Episodes | Legal | Hit | Strike | Pins | Return |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for r in results:
+            sp = r.get("StartPoses")
+            if not sp:
+                continue
+            name = Path(r["checkpoint"]).name
+            for pose_name, pm in sp.get("by_start_pose", {}).items():
+                lines.append(
+                    f"| {name} | {pose_name} | {pm['episodes']} | {pm['legal_rate']:.2f} | "
+                    f"{pm['hit_rate']:.2f} | {pm['strike_rate']:.2f} | {pm['mean_pins']:.2f} | "
+                    f"{pm['mean_return']:.2f} |"
+                )
     return "\n".join(lines)
 
 
@@ -316,6 +416,7 @@ def run_benchmark(
     lag_taus: list[float] | None = None,
     lag_mode: str = "physical",
     out_json: str | None = None,
+    eval_start_poses: bool = False,
 ) -> dict[str, Any]:
     if lag_mode not in ("physical", "kinematic"):
         raise ValueError(f"Unsupported lag_mode {lag_mode!r}; expected 'physical' or 'kinematic'")
@@ -353,14 +454,20 @@ def run_benchmark(
             finally:
                 dr_env.close()
 
-            lag_metrics: dict[str, dict[str, float]] = {}
+            lag_metrics: dict[str, dict[str, Any]] = {}
             if can_lag:
                 lag_episodes = max(1, nodr_episodes)
                 for tau in taus:
                     lag_env = _wrap_for_history(_make_lag_env(ws_cfg, tau, lag_mode), history_len)
                     try:
                         m, peak_err = _eval_env(
-                            lag_env, actor, obs_mean, obs_std, episodes=lag_episodes, seed=seed
+                            lag_env,
+                            actor,
+                            obs_mean,
+                            obs_std,
+                            episodes=lag_episodes,
+                            seed=seed,
+                            presets=nodr_presets,
                         )
                     finally:
                         lag_env.close()
@@ -371,6 +478,7 @@ def run_benchmark(
                         "pins": float(m["mean_pins"]),
                         "legal": float(m["legal_rate"]),
                         "peak_tracking_err_rad": float(peak_err),
+                        "hw_metrics": m.get("hw_metrics", {}),
                     }
 
             entry: dict[str, Any] = {
@@ -382,6 +490,24 @@ def run_benchmark(
             }
             if can_lag:
                 entry["LagStress"] = lag_metrics
+            if eval_start_poses:
+                poses = tuple(ws_cfg.dr.start_pose_presets) or tuple(START_POSE_PRESETS.keys())
+                pose_episodes = max(len(poses), nodr_episodes)
+                pose_env = _wrap_for_history(SO101BowlingEnv(cfg=ws_cfg, dr=False), history_len)
+                try:
+                    pose_metrics, _ = _eval_env(
+                        pose_env,
+                        actor,
+                        obs_mean,
+                        obs_std,
+                        episodes=pose_episodes,
+                        seed=seed,
+                        presets=nodr_presets,
+                        start_poses=poses,
+                    )
+                finally:
+                    pose_env.close()
+                entry["StartPoses"] = pose_metrics
             results.append(entry)
     finally:
         probe_env.close()
@@ -423,6 +549,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Servo lag stress model: 'physical' (STS3215 actuator dynamics) or 'kinematic' (_LaggedArmEnv).",
     )
     p.add_argument("--out-json", type=str, default=None, help="Optional path to write JSON benchmark report.")
+    p.add_argument(
+        "--eval-start-poses",
+        action="store_true",
+        default=False,
+        help="Run an extra NoDR sweep cycling across start pose presets.",
+    )
     return p.parse_args(argv)
 
 
@@ -437,6 +569,7 @@ def main(argv: list[str] | None = None) -> None:
         lag_taus=parse_lag_taus(args.lag_taus),
         lag_mode=args.lag_mode,
         out_json=args.out_json,
+        eval_start_poses=args.eval_start_poses,
     )
 
 
