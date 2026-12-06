@@ -58,6 +58,8 @@ class ScorerConfig:
     r_illegal_penalty: float = -2.0
     r_soft_fault_penalty: float = -0.5
     r_timeout_penalty: float = -0.5
+    use_nearest_pin_approach: bool = False
+    normalize_pin_reward: bool = False
 
 
 @dataclass
@@ -147,6 +149,14 @@ class DeliveryScorer:
         self.u_aim = aim / norm if norm else np.array([1.0, 0.0])
         self.p_stage = self.ball_init_pos.copy()
         cfg = self.config
+        self._aim_dirs = [self.u_aim]
+        if cfg.use_nearest_pin_approach and self.n_active:
+            self._active_pin_xy = pins[active, :2].copy()
+            rel = self._active_pin_xy - self.ball_init_pos[:2]
+            miss = np.abs(self.u_aim[0] * rel[:, 1] - self.u_aim[1] * rel[:, 0])
+            if (miss > cfg.ball_radius + cfg.pin_belly_radius).all():
+                # The centroid ray threads between pins (e.g. a split): aim at the pins themselves.
+                self._aim_dirs = list(rel / np.linalg.norm(rel, axis=1, keepdims=True))
         self.p_stage[:2] -= (cfg.ball_radius + cfg.staging_clearance_m) * self.u_aim
         up = np.asarray(pin_init_up_vectors, dtype=float)
         self.pin_init_up_vectors = up / np.linalg.norm(up, axis=1, keepdims=True)
@@ -268,9 +278,12 @@ class DeliveryScorer:
             self._invalidate("double_tap_restrike")
 
         if self.phase == DeliveryPhase.RELEASED:
-            dx = ball_x - float(self.head_pin_xy[0])
-            dy = ball_y - float(self.head_pin_xy[1])
-            d_head = math.sqrt(dx * dx + dy * dy)
+            if cfg.use_nearest_pin_approach and self.n_active:
+                d_head = float(np.sqrt(((self._active_pin_xy - ball_xy) ** 2).sum(axis=1)).min())
+            else:
+                dx = ball_x - float(self.head_pin_xy[0])
+                dy = ball_y - float(self.head_pin_xy[1])
+                d_head = math.sqrt(dx * dx + dy * dy)
             self._min_ball_head_pin_dist = min(self._min_ball_head_pin_dist, d_head)
             self._left_reach |= ball_x - cfg.ball_radius > cfg.foul_line_x
             vx, vy = float(snap.ball_vel[0]), float(snap.ball_vel[1])
@@ -357,13 +370,18 @@ class DeliveryScorer:
         speed = angle = launch_reward = approach_reward = pin_reward = partial_pin_reward = penalty = 0.0
         reason = self.invalid_reason
         if legal:
-            d_head = float(np.linalg.norm(np.asarray(final_snap.ball_pos[:2]) - self.head_pin_xy))
+            final_xy = np.asarray(final_snap.ball_pos[:2])
+            if cfg.use_nearest_pin_approach and self.n_active:
+                d_head = float(np.sqrt(((self._active_pin_xy - final_xy) ** 2).sum(axis=1)).min())
+            else:
+                d_head = float(np.linalg.norm(final_xy - self.head_pin_xy))
             self._min_ball_head_pin_dist = min(self._min_ball_head_pin_dist, d_head)
             speed = float(np.linalg.norm(self.v_out))
             if speed:
-                forward = np.dot(self.u_aim, self.v_out)
-                lateral = self.u_aim[0] * self.v_out[1] - self.u_aim[1] * self.v_out[0]
-                angle = float(np.arctan2(abs(lateral), forward))
+                angle = min(
+                    float(np.arctan2(abs(u[0] * self.v_out[1] - u[1] * self.v_out[0]), np.dot(u, self.v_out)))
+                    for u in self._aim_dirs
+                )
             if speed >= cfg.min_launch_speed_mps:
                 launch_reward = cfg.w_contact_speed * min(speed / cfg.target_launch_speed_mps, 1.0)
                 launch_reward += cfg.w_launch_angle * float(np.exp(-0.5 * (angle / cfg.aim_sigma_rad) ** 2))
@@ -382,7 +400,10 @@ class DeliveryScorer:
                 np.sum(np.where(self.pin_impacted & ~full_mask, cfg.w_partial_tilt * (bins / 9.0), 0.0))
             )
             strike = self.n_active > 0 and credited == self.n_active
-            pin_reward = cfg.r_pin_credit * credited + (cfg.r_strike_bonus if strike else 0.0) + partial_pin_reward
+            pin_credit = cfg.r_pin_credit
+            if cfg.normalize_pin_reward:
+                pin_credit *= 3.0 / max(1, self.n_active)
+            pin_reward = pin_credit * credited + (cfg.r_strike_bonus if strike else 0.0) + partial_pin_reward
         elif self.phase == DeliveryPhase.INVALID:
             penalty = cfg.r_soft_fault_penalty if reason in SOFT_FAULT_REASONS else cfg.r_illegal_penalty
         else:

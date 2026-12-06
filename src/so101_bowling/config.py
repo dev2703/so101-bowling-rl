@@ -152,6 +152,11 @@ class RewardConfig:
     r_illegal_penalty: float = -2.0
     r_soft_fault_penalty: float = -0.5
     r_timeout_penalty: float = -0.5
+    # Score approach/aim against the nearest active pin; scale per-pin credit to a 3-pin return budget.
+    use_nearest_pin_approach: bool = False
+    normalize_pin_reward: bool = False
+    # Per-step penalty on the servo target-vs-position error norm (0 disables).
+    w_tracking_err: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -187,6 +192,10 @@ class DRConfig:
     max_relative_target_rad: float = 0.0
     joint_qpos_bias_std: float = 0.0
     joint_backlash_rad: float = 0.0
+    # Per-joint gear lash sampled per episode (overrides joint_backlash_rad when hi > 0).
+    joint_backlash_range_rad: tuple[float, float] = (0.0, 0.0)
+    # Elbow droop under load: lifting targets stall by this much (sampled per episode).
+    elbow_sag_range_rad: tuple[float, float] = (0.0, 0.0)
     # Quantize actor joint readings to 2*pi/4095 rad encoder steps.
     encoder_quantize: bool = False
     contact_solref_damping_scale: tuple[float, float] = (1.0, 1.0)
@@ -198,6 +207,9 @@ class DRConfig:
     ball_init_vel_std: float = 0.0
     ball_spawn_edge_prob: float = 0.0
     scene_presets: tuple[str, ...] = ()
+    # Randomized start arm pose: a START_POSE_PRESETS name per episode plus Gaussian joint noise.
+    start_pose_presets: tuple[str, ...] = ()
+    init_qpos_noise_std: float = 0.0
     obstacle_enabled: bool = False
     obstacle_prob: float = 0.0
 

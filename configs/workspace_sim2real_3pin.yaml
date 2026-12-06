@@ -1,0 +1,155 @@
+# SO-101 3-Pin Bowling: sim2real hardware DR calibrated to runs/real/shadow_20261203_132155.npz, multi-start poses
+# (obs layout v3: 37D actor / 69D critic)
+
+robot:
+  mjcf_path: assets/so101/so101_new_calib_camera.xml
+  base_pos: [0.0, 0.0, 0.0]
+  home_qpos:
+    shoulder_pan: 0.0
+    shoulder_lift: -1.55
+    elbow_flex: 1.05
+    wrist_flex: 1.05
+    wrist_roll: 0.0
+    gripper: -0.17453297762778586
+  plastic_rgba: [0.93, 0.92, 0.89, 1.0]
+  servo_rgba: [0.10, 0.10, 0.10, 1.0]
+  control_hz: 20.0
+  physics_dt: 0.002
+  max_action_rad: 0.15
+  action_ema_alpha: 0.5
+
+ball:
+  radius: 0.0485
+  mass: 0.065
+  spawn_pos: [0.28, 0.0]
+  rgba: [0.08, 0.34, 0.86, 1.0]
+
+pin:
+  height: 0.1778
+  belly_radius: 0.03435
+  neck_radius: 0.01615
+  base_radius: 0.0255
+  foot_radius: 0.015
+  mass: 0.022
+  positions:
+    - [0.62, 0.0]
+    - [0.724, -0.060]
+    - [0.724, 0.060]
+  body_rgba: [0.96, 0.94, 0.88, 1.0]
+  stripe_rgba: [0.82, 0.12, 0.12, 1.0]
+  mesh_dir: assets/bowling
+  max_pins: 3
+
+table:
+  desk_x_range: [-0.15, 0.80]
+  desk_y_range: [-0.35, 0.35]
+  desk_thickness: 0.03
+  desk_rgba: [0.80, 0.73, 0.62, 1.0]
+  pad_x_range: [0.08, 0.42]
+  pad_y_range: [-0.18, 0.18]
+  pad_thickness: 0.0035
+  pad_rgba: [0.16, 0.17, 0.19, 1.0]
+  pad_ramp_length: 0.015
+  # MuJoCo condim="6" friction: [slide1, slide2, torsional, roll1, roll2]
+  pad_friction: [0.50, 0.50, 0.005, 0.0025, 0.0025]
+  desk_friction: [0.28, 0.28, 0.003, 0.0008, 0.0008]
+  pin_desk_friction: [0.45, 0.005, 0.0005]
+
+camera:
+  wrist_pos: [0.045, 0.0, -0.028]
+  wrist_xyaxes: [0.0, -1.0, 0.0, 0.990, 0.0, -0.140]
+  wrist_fovy: 72.0
+  tripod_pos: [0.36, -0.58, 0.44]
+  tripod_target: [0.38, 0.0, 0.06]
+  tripod_fovy: 48.0
+  overview_pos: [0.32, 0.0, 0.95]
+  overview_target: [0.35, 0.0, 0.05]
+  overview_fovy: 55.0
+
+delivery:
+  max_steps: 80
+  staging_clearance_m: 0.055
+  foul_line_x: 0.44
+  release_line_x: 0.44
+  min_push_disp_m: 0.025
+  min_launch_speed_mps: 0.25
+  target_launch_speed_mps: 0.95
+  aim_sigma_rad: 0.14
+  sep_dist_m: 0.015
+  sep_duration_s: 0.025
+  wobble_tilt_deg: 12.0
+  full_fall_tilt_deg: 46.0
+  wobble_duration_s: 0.02
+  off_table_z_m: -0.05
+  quiet_vel_mps: 0.02
+  quiet_dwell_s: 0.25
+  max_coast_s: 2.5
+
+reward:
+  gamma: 0.99
+  w_stage_phi: 1.0
+  w_push_phi: 1.5
+  r_first_contact: 1.0
+  w_contact_speed: 1.0
+  w_launch_angle: 1.0
+  w_ball_approach: 1.5
+  ball_approach_sigma_m: 0.08
+  w_partial_tilt: 1.0
+  w_step_penalty: 0.01
+  w_action_jerk: 0.005
+  r_pin_credit: 5.0
+  r_strike_bonus: 5.0
+  r_illegal_penalty: -2.0
+  r_soft_fault_penalty: -0.5
+  r_timeout_penalty: -0.5
+  use_nearest_pin_approach: true
+  normalize_pin_reward: true
+  w_tracking_err: 0.02
+
+dr:
+  enabled: true
+  ball_spawn_dx: 0.03
+  ball_spawn_dy: 0.05
+  ball_mass_range: [0.030, 0.120]
+  pin_mass_range: [0.012, 0.038]
+  rack_shift_x: 0.04
+  rack_shift_y: 0.08
+  pin_pos_jitter: 0.008
+  pin_init_tilt_deg: 3.0
+  pad_roll_friction_scale: [0.6, 1.8]
+  desk_roll_friction_scale: [0.6, 1.8]
+  slide_friction_scale: [0.7, 1.4]
+  action_delay_steps_range: [0, 2]
+  joint_kp_scale: [0.7, 1.3]
+  joint_damping_scale: [0.7, 1.4]
+  joint_qpos_noise_std: 0.005
+
+  # SO-101 STS3215 drivetrain physics
+  joint_frictionloss_scale: [1.0, 4.0]
+  joint_armature_scale: [0.7, 1.5]
+  joint_forcerange_scale: [0.8, 1.1]
+  joint_kv_scale: [0.7, 1.4]
+  servo_tau_range_s: [0.02, 0.11]
+  max_relative_target_rad: 0.5236  # 30 deg per goal write, matching run_real.py
+  joint_qpos_bias_std: 0.01
+  joint_backlash_rad: 0.004
+  joint_backlash_range_rad: [0.002, 0.020]
+  elbow_sag_range_rad: [0.0, 0.055]
+  encoder_quantize: true
+  contact_solref_damping_scale: [0.7, 1.3]
+
+  # Scene edge cases
+  table_tilt_deg: 0.4  # soft rolling friction lets the ball creep: <= ~5 mm per episode at 0.4 deg
+  ball_radius_scale: [0.92, 1.08]
+  ball_init_vel_std: 0.01
+  ball_spawn_edge_prob: 0.15
+
+  # Randomized start arm pose
+  init_qpos_noise_std: 0.035
+  start_pose_presets: [nominal, tucked_high, pan_left, pan_right, elbow_sagged, retracted]
+
+  # Actor-only perception noise (critic stays noiseless)
+  obs_ball_pos_noise_std: 0.004
+  obs_pin_pos_noise_std: 0.004
+  obs_dropout_prob: 0.05
+  obs_ball_delay_steps_range: [0, 1]
