@@ -72,6 +72,21 @@ SCENE_PRESETS: dict[str, tuple[tuple[float, float], ...] | None] = {
     ),
 }
 SPARSE_RANDOM_PINS = 4
+# Start-arm configurations as active-joint offsets (pan, lift, elbow, wrist) from home_qpos. All stay >= 0.02 m
+# above the pad and within joint limits; ball clearance holds over the DR spawn range except the closest corner
+# for elbow_sagged, so reset() re-checks floor and ball gaps and shrinks a pose toward home when needed.
+START_POSE_PRESETS: dict[str, tuple[float, float, float, float]] = {
+    "nominal": (0.0, 0.0, 0.0, 0.0),
+    "tucked_high": (0.0, -0.10, -0.15, -0.10),
+    "pan_left": (0.20, 0.0, 0.0, 0.0),
+    "pan_right": (-0.20, 0.0, 0.0, 0.0),
+    "elbow_sagged": (0.0, 0.0, 0.10, 0.0),
+    "retracted": (0.0, -0.15, 0.0, 0.0),
+}
+_ELBOW = ACTIVE_JOINTS.index("elbow_flex")
+_START_CLEARANCE_Z = 0.02  # lowest arm point above the pad surface
+_START_CLEARANCE_BALL = 0.01  # arm-to-ball surface gap
+_TRACK_STALL_ERR, _TRACK_STALL_MOVE = 0.02, 0.002  # rad: stiction = commanded but not moving
 _SPARSE_Y_MAX = 0.22
 _OBSTACLE_R_RANGE = (0.015, 0.03)
 _OBSTACLE_X_RANGE = (0.46, 0.57)
@@ -197,6 +212,16 @@ class SO101BowlingEnv(gym.Env):
         arm_aabb = self.model.geom_aabb[self._arm_geoms].reshape(-1, 2, 3)
         self._arm_aabb_c = arm_aabb[:, 0].copy()
         self._arm_aabb_h = arm_aabb[:, 1].copy()
+        lift_body = int(self.model.jnt_bodyid[ids.all_joint_ids[1]])
+
+        def _swings(body: int) -> bool:  # on or below the shoulder_lift link, so it can reach the pad
+            while body > 0 and body != lift_body:
+                body = int(self.model.body_parentid[body])
+            return body == lift_body
+
+        swing = [i for i, g in enumerate(self._arm_geoms) if _swings(int(self.model.geom_bodyid[g]))]
+        self._swing_geoms = self._arm_geoms[swing]
+        self._swing_aabb_c, self._swing_aabb_h = self._arm_aabb_c[swing], self._arm_aabb_h[swing]
         self._pusher_set = frozenset(ids.pusher_geom_ids)
         self._arm_set = frozenset(ids.arm_geom_ids)
         self._table_set = frozenset(ids.table_geom_ids)
@@ -292,6 +317,16 @@ class SO101BowlingEnv(gym.Env):
         self._servo_alpha = 0.0
         self._qpos_bias = np.zeros(len(ACTIVE_JOINTS))
         self._ball_obs_delay = 0
+        self._backlash_b = np.zeros(len(ACTIVE_JOINTS))
+        self._elbow_sag = 0.0
+        self._start_pose_name = "nominal"
+        dr = self.cfg.dr
+        self._has_servo_stage = (
+            dr.max_relative_target_rad > 0.0
+            or dr.joint_backlash_rad > 0.0
+            or dr.joint_backlash_range_rad[1] > 0.0
+            or dr.elbow_sag_range_rad[1] > 0.0
+        )
 
         self.action_space = spaces.Box(-1.0, 1.0, shape=(len(ACTIVE_JOINTS),), dtype=np.float32)
         self.actor_obs_dim = actor_obs_dim(n_pins, self.obs_layout_version)
@@ -370,10 +405,13 @@ class SO101BowlingEnv(gym.Env):
             raise ValueError(f"ball_radius_scale must lie within [0.5, 1.5], got {dr.ball_radius_scale!r}")
         _check_pair("servo_tau_range_s", dr.servo_tau_range_s, strict=False)
         _check_int_range("obs_ball_delay_steps_range", dr.obs_ball_delay_steps_range)
+        for name in ("joint_backlash_range_rad", "elbow_sag_range_rad"):
+            _check_pair(name, getattr(dr, name), strict=False)
         for name in (
             "max_relative_target_rad",
             "joint_qpos_bias_std",
             "joint_backlash_rad",
+            "init_qpos_noise_std",
             "ball_init_vel_std",
             "obs_ball_pos_noise_std",
             "obs_pin_pos_noise_std",
@@ -384,6 +422,18 @@ class SO101BowlingEnv(gym.Env):
             _check_scalar(name, getattr(dr, name), hi=1.0)
         if dr.obstacle_prob > 0.0 and not dr.obstacle_enabled:
             raise ValueError("obstacle_prob > 0 requires obstacle_enabled: true")
+        poses = dr.start_pose_presets
+        if not (isinstance(poses, tuple) and all(isinstance(p, str) for p in poses)):
+            raise ValueError(f"start_pose_presets must be a tuple of pose names, got {poses!r}")
+        if unknown_poses := sorted(set(poses) - set(START_POSE_PRESETS)):
+            raise ValueError(
+                f"Unknown start_pose_presets: {', '.join(unknown_poses)} (known: {', '.join(START_POSE_PRESETS)})"
+            )
+        rew = self.cfg.reward
+        for name in ("use_nearest_pin_approach", "normalize_pin_reward"):
+            if not isinstance(getattr(rew, name), bool):
+                raise ValueError(f"{name} must be a bool, got {getattr(rew, name)!r}")
+        _check_scalar("w_tracking_err", rew.w_tracking_err)
 
         presets = dr.scene_presets
         if not (isinstance(presets, tuple) and all(isinstance(p, str) for p in presets)):
@@ -424,13 +474,18 @@ class SO101BowlingEnv(gym.Env):
     # ------------------------------------------------------------------ reset
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
+        options = options if isinstance(options, dict) else {}
+        preset, start_pose = options.get("preset"), options.get("start_pose")
+        if preset is not None:
+            self._check_preset(preset)
+        if start_pose is not None and start_pose not in START_POSE_PRESETS:
+            raise ValueError(f"Unknown start pose {start_pose!r} (known: {', '.join(START_POSE_PRESETS)})")
         super().reset(seed=self._initial_seed if seed is None else seed)
         self._initial_seed = None
         self._restore_nominal_model()
-        preset = options.get("preset") if isinstance(options, dict) else None
         if self.dr_enabled:
             self._randomize_model()
-            layout = self._sample_layout()
+            layout = self._sample_layout(preset)
         else:
             layout = self._nominal_layout(preset=preset)
         self._apply_layout_to_model(layout)
@@ -440,6 +495,10 @@ class SO101BowlingEnv(gym.Env):
         self.data.qpos[self._all_qpos_addrs] = self._home
         self._hold(self._active_home)
         self._apply_layout_to_state(layout)
+        start_q = self._choose_start_pose(start_pose)
+        if start_q is not self._active_home:
+            self.data.qpos[self.ids.active_qpos_addrs] = start_q
+            self._hold(start_q)
         mujoco.mj_forward(self.model, self.data)
         mujoco.mj_step(self.model, self.data, nstep=20)
         if self.dr_enabled:
@@ -460,7 +519,7 @@ class SO101BowlingEnv(gym.Env):
         )
         self._head_idx = self.scorer.head_pin_index
         self._step_count = 0
-        self._cmd_target = self._active_home.copy()
+        self._cmd_target = start_q.copy()
         self._smooth_action = np.zeros(len(ACTIVE_JOINTS), dtype=np.float64)
         self._prev_delta = np.zeros(len(ACTIVE_JOINTS), dtype=np.float64)
         lo, hi = self.cfg.dr.action_delay_steps_range
@@ -470,6 +529,7 @@ class SO101BowlingEnv(gym.Env):
         self._sample_episode_sensing()
         self._backlash_out = self._cmd_target.copy()
         self._lag_ctrl = self._cmd_target.copy()
+        self._reset_hw_metrics()
         self._needs_reset = False
         q_actor = self._read_actor_qpos()
         self._prev_q_obs = q_actor.copy()
@@ -481,6 +541,53 @@ class SO101BowlingEnv(gym.Env):
         self._prev_ball_pos = self._perc_ball.copy()
         self._last_ball_vel_actor = np.zeros(3, dtype=np.float64)
         return self._observation(q_actor, qd_actor), {}
+
+    def _check_preset(self, preset: str) -> None:
+        if preset not in SCENE_PRESETS:
+            raise ValueError(f"Unknown scene preset {preset!r} (known: {', '.join(SCENE_PRESETS)})")
+        if not self._v4 and self._preset_count(preset, self.n_pins) < self.n_pins:
+            raise ValueError(f"Scene preset {preset!r} deactivates pins, which requires the v4 layout")
+
+    def _choose_start_pose(self, option: str | None) -> np.ndarray:
+        """Active-joint start configuration; ``self._active_home`` itself when it is the plain home pose.
+
+        An explicit ``option`` replaces the random preset pick. Noise is added only under DR; a pose that would
+        touch the pad or ball (e.g. a close ball spawn) is shrunk toward home rather than rejected.
+        """
+        dr, rng = self.cfg.dr, self.np_random
+        name = option
+        if name is None and self.dr_enabled and dr.start_pose_presets:
+            name = dr.start_pose_presets[int(rng.integers(len(dr.start_pose_presets)))]
+        name = name or "nominal"
+        offset = np.asarray(START_POSE_PRESETS[name])
+        if self.dr_enabled and dr.init_qpos_noise_std > 0.0:
+            offset = offset + rng.normal(0.0, dr.init_qpos_noise_std, size=len(ACTIVE_JOINTS))
+        self._start_pose_name = name
+        goal = np.clip(self._active_home + offset, self.q_min, self.q_max)
+        if np.array_equal(goal, self._active_home):
+            return self._active_home
+        for frac in (1.0, 0.5):
+            q = self._active_home + frac * (goal - self._active_home)
+            if self._start_pose_clear(q):
+                return q
+        self._start_pose_name = "nominal"
+        return self._active_home
+
+    def _start_pose_clear(self, q: np.ndarray) -> bool:
+        """True when the arm at ``q`` sits above the pad and clear of the (already placed) ball."""
+        data, model, addrs = self.data, self.model, self.ids.active_qpos_addrs
+        saved = data.qpos[addrs].copy()
+        data.qpos[addrs] = q
+        mujoco.mj_kinematics(model, data)
+        zrow = data.geom_xmat[self._swing_geoms, 6:9]
+        low = data.geom_xpos[self._swing_geoms, 2] + (zrow * self._swing_aabb_c).sum(1) - (
+            np.abs(zrow) * self._swing_aabb_h
+        ).sum(1)
+        ball = self.ids.ball_geom_id
+        gap = min(mujoco.mj_geomDistance(model, data, int(g), ball, 1.0, None) for g in self._arm_geoms)
+        data.qpos[addrs] = saved
+        floor_ok = low.min() >= float(self.cfg.table.pad_thickness) + _START_CLEARANCE_Z
+        return bool(floor_ok and gap >= _START_CLEARANCE_BALL)
 
     def _restore_nominal_model(self) -> None:
         m = self.model
@@ -601,10 +708,6 @@ class SO101BowlingEnv(gym.Env):
                 active=self._nominal_active.copy(),
                 obstacle=np.zeros(4),
             )
-        if preset not in SCENE_PRESETS:
-            raise ValueError(f"Unknown scene preset {preset!r} (known: {', '.join(SCENE_PRESETS)})")
-        if not self._v4 and self._preset_count(preset, self.n_pins) < self.n_pins:
-            raise ValueError(f"Scene preset {preset!r} deactivates pins, which requires the v4 layout")
         geom = SCENE_PRESETS[preset]
         base = (
             self._sample_sparse(min(SPARSE_RANDOM_PINS, self.n_pins))
@@ -631,10 +734,10 @@ class SO101BowlingEnv(gym.Env):
             ball_xy = np.clip(ball_xy, (px0 + margin, py0 + margin), (px1 - margin, py1 - margin))
         return ball_xy
 
-    def _sample_layout(self) -> _SceneLayout:
+    def _sample_layout(self, preset: str | None = None) -> _SceneLayout:
         dr, rng, P = self.cfg.dr, self.np_random, self.n_pins
         ball_xy = self._sample_ball_xy()
-        if not self._v4 and not dr.scene_presets:
+        if not self._v4 and not dr.scene_presets and preset is None:
             # Legacy v3 path: identical draws and arithmetic to the original environment.
             shift = (
                 rng.uniform(-dr.rack_shift_x, dr.rack_shift_x),
@@ -653,19 +756,19 @@ class SO101BowlingEnv(gym.Env):
             pin_xy = base_xy + (shift + jitters)
             layout = _SceneLayout(ball_xy, pin_xy, np.ones(P, dtype=bool), np.zeros(4))
         else:
-            layout = self._sample_scene(ball_xy)
+            layout = self._sample_scene(ball_xy, preset)
         if dr.obstacle_enabled and self.ids.obstacle_body_id is not None and dr.obstacle_prob > 0.0:
             if rng.random() < dr.obstacle_prob:
                 layout.obstacle = self._sample_obstacle(layout)
         return layout
 
-    def _sample_scene(self, ball_xy: np.ndarray) -> _SceneLayout:
-        """Pick a rack (preset, random subset, or configured), shift it to fit, and jitter each pin."""
+    def _sample_scene(self, ball_xy: np.ndarray, preset: str | None = None) -> _SceneLayout:
+        """Pick a rack (given or random preset, random subset, or configured), shift it to fit, jitter each pin."""
         dr, rng, P = self.cfg.dr, self.np_random, self.n_pins
-        preset: str | None = None
         jitter_rack = True
-        if dr.scene_presets:
+        if preset is None and dr.scene_presets:
             preset = dr.scene_presets[int(rng.integers(len(dr.scene_presets)))]
+        if preset is not None:
             geom = SCENE_PRESETS[preset]
             if geom is None:
                 base = self._sample_sparse(min(SPARSE_RANDOM_PINS, P))
@@ -819,6 +922,8 @@ class SO101BowlingEnv(gym.Env):
         dr, rng = self.cfg.dr, self.np_random
         self._qpos_bias = np.zeros(len(ACTIVE_JOINTS))
         self._ball_obs_delay = 0
+        self._backlash_b = np.zeros(len(ACTIVE_JOINTS))
+        self._elbow_sag = 0.0
         if not self.dr_enabled:
             return
         if dr.joint_qpos_bias_std > 0.0:
@@ -828,6 +933,13 @@ class SO101BowlingEnv(gym.Env):
         if hi > 0:
             self._ball_obs_delay = int(rng.integers(lo, hi + 1))
             self._dr_extra[25] = float(self._ball_obs_delay)
+        # Drivetrain lash and elbow droop: per-joint range overrides the scalar backlash when hi > 0.
+        if dr.joint_backlash_range_rad[1] > 0.0:
+            self._backlash_b = rng.uniform(*dr.joint_backlash_range_rad, size=len(ACTIVE_JOINTS))
+        else:
+            self._backlash_b[:] = dr.joint_backlash_rad
+        if dr.elbow_sag_range_rad[1] > 0.0:
+            self._elbow_sag = float(rng.uniform(*dr.elbow_sag_range_rad))
 
     # ------------------------------------------------------------------ stepping
 
@@ -836,18 +948,55 @@ class SO101BowlingEnv(gym.Env):
         self.data.ctrl[self.ids.held_actuator_ids] = self._held_home
 
     def _servo_target(self, target: np.ndarray) -> np.ndarray:
-        """Apply the relative-goal clamp and gear backlash (both disabled by default)."""
-        dr = self.cfg.dr
+        """Apply the relative-goal clamp, per-joint gear backlash and elbow sag (all disabled by default)."""
+        dr, hw = self.cfg.dr, self._hw
+        q = self.data.qpos[self.ids.active_qpos_addrs]
         if dr.max_relative_target_rad > 0.0:
-            q = self.data.qpos[self.ids.active_qpos_addrs]
             m = dr.max_relative_target_rad
             target = q + np.clip(target - q, -m, m)
-        if dr.joint_backlash_rad > 0.0:
-            b = dr.joint_backlash_rad
+        b = self._backlash_b
+        if b.any():
             gap = target - self._backlash_out
-            self._backlash_out = np.where(np.abs(gap) > b, target - b * np.sign(gap), self._backlash_out)
-            target = self._backlash_out.copy()
+            out = np.where(np.abs(gap) > b, target - b * np.sign(gap), self._backlash_out)
+            hw["deadband_ticks"] += bool(((np.abs(gap) <= b) & (gap != 0.0)).any())
+            hw["lost_motion"] += float(np.abs((target - hw["lash_in"]) - (out - self._backlash_out)).sum())
+            hw["lash_in"] = target
+            self._backlash_out = out
+            target = out.copy()
+        if self._elbow_sag > 0.0 and target[_ELBOW] < q[_ELBOW]:
+            # Lifting against gravity: the elbow stalls short of the commanded lift by the droop.
+            sagged = min(float(self.q_max[_ELBOW]), float(target[_ELBOW] + self._elbow_sag))
+            hw["max_sag"] = max(hw["max_sag"], float(sagged - target[_ELBOW]))
+            target = target.copy()
+            target[_ELBOW] = sagged
         return target
+
+    def _reset_hw_metrics(self) -> None:
+        """Per-episode real-hardware diagnostics, reported as ``info["hw_metrics"]`` when the episode ends."""
+        self._hw = dict(
+            peak_err=0.0, sq_err=0.0, steps=0, stall_ticks=0, saturated=0, deadband_ticks=0, lost_motion=0.0,
+            max_sag=0.0, lash_in=self._backlash_out.copy(),
+        )
+
+    def _hw_metrics(self) -> dict:
+        hw, dofs = self._hw, self.ids.active_qvel_addrs
+        n = max(1, hw["steps"])
+        return dict(
+            peak_tracking_err_rad=hw["peak_err"],
+            rms_tracking_err_rad=math.sqrt(hw["sq_err"] / (n * len(ACTIVE_JOINTS))),
+            backlash_deadband_ticks=hw["deadband_ticks"],
+            backlash_lost_motion_rad=hw["lost_motion"],
+            stiction_stall_ticks=hw["stall_ticks"],
+            max_elbow_sag_rad=hw["max_sag"],
+            action_saturation_rate=hw["saturated"] / (n * len(ACTIVE_JOINTS)),
+            start_pose=self._start_pose_name,
+            preset=self._scene_preset,
+            active_pins=self.scorer.n_active,
+            servo_tau_s=float(self._dr_extra[16]),
+            action_delay_steps=self._action_delay,
+            mean_frictionloss=float(self.model.dof_frictionloss[dofs].mean()),
+            mean_backlash_rad=float(self._backlash_b.mean()),
+        )
 
     def step(self, action):
         if self._needs_reset:
@@ -857,6 +1006,7 @@ class SO101BowlingEnv(gym.Env):
             raise ValueError("Expected 4 finite action values")
 
         raw_act = np.clip(action, -1.0, 1.0)
+        self._hw["saturated"] += int(np.count_nonzero(np.abs(raw_act) >= 0.99))
         alpha = self.action_ema_alpha
         self._smooth_action = alpha * raw_act + (1.0 - alpha) * self._smooth_action
         scale = self.max_action_rad
@@ -866,12 +1016,13 @@ class SO101BowlingEnv(gym.Env):
 
         self._target_queue.append(next_target.copy())
         ctrl_target = self._target_queue.popleft()
-        if self.dr_enabled and (self.cfg.dr.max_relative_target_rad > 0.0 or self.cfg.dr.joint_backlash_rad > 0.0):
+        if self.dr_enabled and self._has_servo_stage:
             ctrl_target = self._servo_target(ctrl_target)
         lag = self._servo_alpha if self.dr_enabled else 0.0
         if lag <= 0.0:
             self._hold(ctrl_target)
 
+        q_prev = self.data.qpos[self.ids.active_qpos_addrs].copy()
         for _ in range(self.substeps):
             if lag > 0.0:
                 self._lag_ctrl += lag * (ctrl_target - self._lag_ctrl)
@@ -887,6 +1038,20 @@ class SO101BowlingEnv(gym.Env):
         reward = self.scorer.step_control_reward(
             snap.paddle_pos, applied_delta / scale, self._prev_delta / scale
         )
+        q_now = self.data.qpos[self.ids.active_qpos_addrs]
+        cmd_err = self._cmd_target - q_now
+        ctrl_err = ctrl_target - q_now
+        hw = self._hw
+        hw["steps"] += 1
+        hw["peak_err"] = max(hw["peak_err"], float(np.abs(cmd_err).max()))
+        hw["sq_err"] += float(cmd_err @ cmd_err)
+        hw["stall_ticks"] += int(bool(np.any(
+            (np.abs(ctrl_err) > _TRACK_STALL_ERR) & (np.abs(q_now - q_prev) < _TRACK_STALL_MOVE)
+        )))
+        if self.cfg.reward.w_tracking_err > 0.0:
+            track_cost = self.cfg.reward.w_tracking_err * float(np.linalg.norm(cmd_err))
+            reward -= track_cost
+            self.scorer.record_cost_penalty(track_cost)
         self._prev_delta = applied_delta
 
         info: dict = {}
@@ -918,6 +1083,7 @@ class SO101BowlingEnv(gym.Env):
                 legal_delivery=outcome.legal_delivery,
                 touched_ball=outcome.touched_ball,
                 active_pins=self.scorer.n_active,
+                hw_metrics=self._hw_metrics(),
             )
 
         mujoco.mj_forward(self.model, self.data)
