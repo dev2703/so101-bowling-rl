@@ -46,11 +46,14 @@ def evaluate(args: argparse.Namespace) -> dict[str, object]:
     rng = np.random.default_rng(args.seed)
     ws_cfg = load_config(args.workspace_config)
     viewer = None
+    coasted = [False]
 
-    def _sync_coast() -> None:
+    def _sync_coast(dt_s: float = 0.0) -> None:
+        coasted[0] = True
         if viewer is not None and viewer.is_running():
             viewer.sync()
-            time.sleep(base_env._control_dt)
+            if dt_s > 0.0:
+                time.sleep(dt_s)
 
     base_env = SO101BowlingEnv(
         cfg=ws_cfg,
@@ -108,6 +111,7 @@ def evaluate(args: argparse.Namespace) -> dict[str, object]:
                 else:
                     act = actor.act(obs["actor"], obs_mean, obs_std, deterministic=not args.stochastic)
 
+                coasted[0] = False
                 obs, rew, term, trunc, info = env.step(act)
                 ep_ret += float(rew)
                 steps += 1
@@ -116,10 +120,11 @@ def evaluate(args: argparse.Namespace) -> dict[str, object]:
                 if viewer is not None:
                     if not viewer.is_running():
                         return {}
-                    viewer.sync()
-                    rem = base_env._control_dt - (time.perf_counter() - t_step)
-                    if rem > 0.0:
-                        time.sleep(rem)
+                    if not coasted[0]:
+                        viewer.sync()
+                        rem = base_env._control_dt - (time.perf_counter() - t_step)
+                        if rem > 0.0:
+                            time.sleep(rem)
 
             legal = bool(info.get("legal_delivery", False))
             credited = int(info.get("credited_pins", 0))

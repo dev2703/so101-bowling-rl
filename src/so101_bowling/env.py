@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, replace
+import inspect
 import math
 
 import gymnasium as gym
@@ -162,14 +163,14 @@ class SO101BowlingEnv(gym.Env):
         scorer_cfg: ScorerConfig | None = None,
         seed: int | None = None,
         dr: bool | None = None,
-        on_coast_step: Callable[[], None] | None = None,
+        on_coast_step: Callable[[float], None] | None = None,
     ) -> None:
         super().__init__()
         self.cfg = cfg if cfg is not None else load_config()
         self.cal = cal if cal is not None else load_calibration()
         self.dr_enabled = self.cfg.dr.enabled if dr is None else dr
         self._initial_seed = seed
-        self._on_coast_step = on_coast_step
+        self._on_coast_step = self._wrap_coast_cb(on_coast_step)
         self._needs_reset = True
 
         alpha = self.cfg.robot.action_ema_alpha
@@ -300,6 +301,25 @@ class SO101BowlingEnv(gym.Env):
             "critic": spaces.Box(-np.inf, np.inf, shape=(self.critic_obs_dim,), dtype=np.float32),
         })
 
+    @staticmethod
+    def _wrap_coast_cb(cb: Callable[..., None] | None) -> Callable[[float], None] | None:
+        if cb is None:
+            return None
+        try:
+            params = inspect.signature(cb).parameters.values()
+            accepts_arg = any(
+                p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.VAR_POSITIONAL,
+                )
+                for p in params
+            )
+        except (ValueError, TypeError):
+            accepts_arg = True
+        return cb if accepts_arg else (lambda _dt_s: cb())
+
     @property
     def obs_layout_version(self) -> int:
         return obs_layout_version(self.cfg)
@@ -407,11 +427,12 @@ class SO101BowlingEnv(gym.Env):
         super().reset(seed=self._initial_seed if seed is None else seed)
         self._initial_seed = None
         self._restore_nominal_model()
+        preset = options.get("preset") if isinstance(options, dict) else None
         if self.dr_enabled:
             self._randomize_model()
             layout = self._sample_layout()
         else:
-            layout = self._nominal_layout()
+            layout = self._nominal_layout(preset=preset)
         self._apply_layout_to_model(layout)
         # mj_setConst overwrites data.qpos, so it must run before the state is initialized.
         mujoco.mj_setConst(self.model, self.data)
@@ -572,13 +593,28 @@ class SO101BowlingEnv(gym.Env):
 
     # ------------------------------------------------------------------ scene layout
 
-    def _nominal_layout(self) -> _SceneLayout:
-        return _SceneLayout(
-            ball_xy=self._qpos0_ball_xy.copy(),
-            pin_xy=self._qpos0_pin_xy.copy(),
-            active=self._nominal_active.copy(),
-            obstacle=np.zeros(4),
+    def _nominal_layout(self, preset: str | None = None) -> _SceneLayout:
+        if preset is None:
+            return _SceneLayout(
+                ball_xy=self._qpos0_ball_xy.copy(),
+                pin_xy=self._qpos0_pin_xy.copy(),
+                active=self._nominal_active.copy(),
+                obstacle=np.zeros(4),
+            )
+        if preset not in SCENE_PRESETS:
+            raise ValueError(f"Unknown scene preset {preset!r} (known: {', '.join(SCENE_PRESETS)})")
+        if not self._v4 and self._preset_count(preset, self.n_pins) < self.n_pins:
+            raise ValueError(f"Scene preset {preset!r} deactivates pins, which requires the v4 layout")
+        geom = SCENE_PRESETS[preset]
+        base = (
+            self._sample_sparse(min(SPARSE_RANDOM_PINS, self.n_pins))
+            if geom is None
+            else np.asarray(geom[: self.n_pins], dtype=float)
         )
+        n = len(base)
+        pin_xy = self._qpos0_pin_xy.copy()
+        pin_xy[:n] = base
+        return _SceneLayout(self._qpos0_ball_xy.copy(), pin_xy, np.arange(self.n_pins) < n, np.zeros(4), preset)
 
     def _sample_ball_xy(self) -> np.ndarray:
         dr, rng = self.cfg.dr, self.np_random
@@ -860,16 +896,18 @@ class SO101BowlingEnv(gym.Env):
                 self._hold(self.data.qpos[self.ids.active_qpos_addrs])
                 coast_steps = 0
                 settled, unresolved = self.scorer.is_coast_settled(0.0)
+                if self._on_coast_step is not None:
+                    self._on_coast_step(0.0)
                 while not settled:
                     snap = self._advance()
                     coast_steps += 1
                     if self._on_coast_step is not None and coast_steps % self.substeps == 0:
-                        self._on_coast_step()
+                        self._on_coast_step(self._control_dt)
                     settled, unresolved = self.scorer.is_coast_settled(
                         coast_steps * self.scorer.config.sim_dt
                     )
-                if self._on_coast_step is not None and coast_steps % self.substeps != 0:
-                    self._on_coast_step()
+                if self._on_coast_step is not None and (rem := coast_steps % self.substeps) != 0:
+                    self._on_coast_step(rem * self.cfg.robot.physics_dt)
             outcome = self.scorer.finalize_episode(snap, unresolved)
             reward += outcome.total_terminal_reward
             info.update(
