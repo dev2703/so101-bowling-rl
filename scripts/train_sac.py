@@ -40,16 +40,16 @@ class SACConfig:
     learning_starts: int = 8_000
     batch_size: int = 256
     # Gradient updates per collected environment transition (utd * num_envs per vector step).
-    utd: float = 1.0
+    utd: float = 0.5
     gamma: float = 0.99
     tau: float = 0.005
     actor_lr: float = 3e-4
     critic_lr: float = 3e-4
     alpha_lr: float = 3e-4
     auto_alpha: bool = True
-    init_alpha: float = 0.2
-    target_entropy_scale: float = 1.0  # target entropy = -target_entropy_scale * act_dim
-    reward_scale: float = 1.0
+    init_alpha: float = 0.1
+    target_entropy_scale: float = 0.5  # target entropy = -target_entropy_scale * act_dim
+    reward_scale: float = 0.2
     hidden: int = 256
     max_grad_norm: float = 1.0
     seed: int = 0

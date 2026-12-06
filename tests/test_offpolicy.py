@@ -402,3 +402,15 @@ def test_offpolicy_configs_match_dataclass_defaults(monkeypatch: pytest.MonkeyPa
         assert load_policy_config(cls, REPO_ROOT / "configs" / f"{name}.yaml") == cls()
     assert SACConfig().total_steps == TD3Config().total_steps == 400_000
     assert gym.vector.AutoresetMode.SAME_STEP is not None
+
+
+def test_sac_yaml_loads_tuned_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    from so101_bowling import load_policy_config
+    from train_sac import SACConfig
+
+    cfg = load_policy_config(SACConfig, REPO_ROOT / "configs" / "sac.yaml")
+    assert cfg.reward_scale == 0.2
+    assert cfg.target_entropy_scale == 0.5
+    assert cfg.init_alpha == 0.1
+    assert cfg.utd == 0.5
