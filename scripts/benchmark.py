@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, deque
-import importlib
 import json
 import math
 from pathlib import Path
@@ -12,18 +11,12 @@ from typing import Any
 
 import gymnasium as gym
 import numpy as np
-import torch
 
 from so101_bowling import SO101BowlingEnv, load_config
 from so101_bowling.config import WorkspaceConfig
 from so101_bowling.env import OBS_LAYOUT_VERSION
-from so101_bowling.policy import Actor
+from so101_bowling.policy import ActorHistoryWrapper, load_any_actor
 from so101_bowling.scorer import DeliveryPhase
-
-try:
-    from scripts.train_ppo_history import ActorHistoryWrapper
-except ImportError:
-    from train_ppo_history import ActorHistoryWrapper
 
 
 class _LaggedArmEnv(SO101BowlingEnv):
@@ -181,60 +174,36 @@ def parse_lag_taus(raw: str) -> list[float]:
 def _load_checkpoint_policy(
     ckpt_path: Path, base_env: SO101BowlingEnv
 ) -> tuple[str, int, Any, np.ndarray, np.ndarray]:
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-    algo = str(ckpt.get("algo", "ppo"))
-    args_dict = ckpt.get("args", {}) if isinstance(ckpt.get("args"), dict) else {}
-    history_len = int(ckpt.get("history_len", args_dict.get("history_len", 1)))
-    if history_len < 1:
-        raise ValueError(f"{ckpt_path}: invalid history_len={history_len}")
-
     expected_layout = getattr(base_env, "obs_layout_version", OBS_LAYOUT_VERSION)
-    ckpt_layout = ckpt.get("obs_layout_version")
-    if ckpt_layout != expected_layout:
-        raise ValueError(
-            f"{ckpt_path}: obs_layout_version={ckpt_layout!r} does not match env {expected_layout!r}"
-        )
-
+    actor, obs_mean, obs_std, meta = load_any_actor(
+        ckpt_path, expected_layout_version=expected_layout
+    )
+    algo = str(meta["algo"])
+    history_len = int(meta["history_len"])
     base_actor_dim = int(base_env.observation_space["actor"].shape[0])
     expected_obs_dim = base_actor_dim * history_len
     expected_act_dim = int(base_env.action_space.shape[0])
 
-    if algo in ("ppo", "ppo_history"):
-        obs_dim = int(ckpt["obs_dim"])
-        act_dim = int(ckpt["act_dim"])
-        if obs_dim != expected_obs_dim:
-            raise ValueError(
-                f"{ckpt_path}: obs_dim={obs_dim} != expected {expected_obs_dim} "
-                f"(base={base_actor_dim}, history_len={history_len})"
-            )
-        if act_dim != expected_act_dim:
-            raise ValueError(f"{ckpt_path}: act_dim={act_dim} != env {expected_act_dim}")
-        hidden = int(args_dict.get("hidden", 128))
-        actor = Actor(obs_dim, act_dim, hidden=hidden)
-        actor.load_state_dict(ckpt["actor_state_dict"], strict=True)
-        actor.eval()
-        obs_mean = ckpt["obs_mean"].numpy().astype(np.float32)
-        obs_std = ckpt["obs_std"].numpy().astype(np.float32)
-    elif algo in ("sac", "td3"):
-        try:
-            algos_mod = importlib.import_module("so101_bowling.algos")
-            load_offpolicy_actor = getattr(algos_mod, "load_offpolicy_actor")
-        except (ImportError, AttributeError) as exc:
-            raise RuntimeError(
-                f"{ckpt_path}: algo={algo!r} requires so101_bowling.algos.load_offpolicy_actor"
-            ) from exc
-        actor, obs_mean, obs_std = load_offpolicy_actor(ckpt_path)
-        obs_mean = np.asarray(obs_mean, dtype=np.float32)
-        obs_std = np.asarray(obs_std, dtype=np.float32)
-    else:
-        raise ValueError(f"{ckpt_path}: unsupported checkpoint algo {algo!r}")
-
+    obs_mean = np.asarray(obs_mean, dtype=np.float32)
+    obs_std = np.asarray(obs_std, dtype=np.float32)
     if obs_mean.shape != (expected_obs_dim,) or obs_std.shape != (expected_obs_dim,):
         raise ValueError(
-            f"{ckpt_path}: obs_mean/obs_std shape {obs_mean.shape}/{obs_std.shape} != ({expected_obs_dim},)"
+            f"{ckpt_path}: obs_mean/obs_std shape {obs_mean.shape}/{obs_std.shape} "
+            f"!= ({expected_obs_dim},) (base={base_actor_dim}, history_len={history_len})"
         )
     if not (np.isfinite(obs_mean).all() and np.isfinite(obs_std).all() and (obs_std > 0.0).all()):
         raise ValueError(f"{ckpt_path}: obs_mean/obs_std must be finite with obs_std > 0")
+
+    out_dim: int | None = None
+    if hasattr(actor, "mean") and hasattr(actor.mean, "out_features"):
+        out_dim = int(actor.mean.out_features)
+    elif hasattr(actor, "net"):
+        for layer in reversed(list(actor.net)):
+            if hasattr(layer, "out_features"):
+                out_dim = int(layer.out_features)
+                break
+    if out_dim is not None and out_dim != expected_act_dim:
+        raise ValueError(f"{ckpt_path}: act_dim={out_dim} != env {expected_act_dim}")
     return algo, history_len, actor, obs_mean, obs_std
 
 

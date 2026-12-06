@@ -74,6 +74,13 @@ def _gpu_fallback_chain(gpu: str) -> list[str]:
     return ["none"]
 
 
+_DEFAULT_OUT_BY_TRAINER = {
+    "train_ppo_history": "checkpoints/ppo_hist.pt",
+    "train_sac": "checkpoints/sac.pt",
+    "train_td3": "checkpoints/td3.pt",
+}
+
+
 def _resolve_out_arg(script: str, args_list: list[str]) -> str:
     cfg_path: str | None = None
     for i, tok in enumerate(args_list):
@@ -93,7 +100,10 @@ def _resolve_out_arg(script: str, args_list: list[str]) -> str:
             raw = yaml.safe_load(candidate.read_text(encoding="utf-8")) or {}
             if isinstance(raw, dict) and raw.get("out"):
                 return str(raw["out"])
-    return "checkpoints/ppo_hist.pt" if "ppo_history" in script else "checkpoints/ppo.pt"
+    stem = Path(script).stem
+    if stem in _DEFAULT_OUT_BY_TRAINER:
+        return _DEFAULT_OUT_BY_TRAINER[stem]
+    return "checkpoints/ppo_hist.pt" if "ppo_history" in stem else "checkpoints/ppo.pt"
 
 
 def _build_remote_driver(

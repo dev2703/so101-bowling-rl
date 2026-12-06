@@ -702,3 +702,178 @@ def test_benchmark_v4_nodr_preset_sweep(tmp_path: Path, monkeypatch: pytest.Monk
     benchmark.run_benchmark([str(ckpt3)], dr_episodes=1, nodr_episodes=2, seed=50000, lag_taus=[])
     nodr3 = [(p, opt) for dr_on, p, opt in recorded if not dr_on]
     assert nodr3 == [(None, None), (None, None)]
+
+
+# --- PR: lean codebase + runner fixes -------------------------------------------------
+
+
+def test_actor_history_wrapper_single_source_of_truth():
+    import so101_bowling
+    from so101_bowling import policy
+
+    assert "ActorHistoryWrapper" in so101_bowling.__all__
+    assert so101_bowling.ActorHistoryWrapper is policy.ActorHistoryWrapper
+    assert train_ppo_history.ActorHistoryWrapper is policy.ActorHistoryWrapper
+    assert benchmark.ActorHistoryWrapper is policy.ActorHistoryWrapper
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        ("scripts/train.py", "checkpoints/ppo.pt"),
+        ("scripts/train_ppo_history.py", "checkpoints/ppo_hist.pt"),
+        ("scripts/train_sac.py", "checkpoints/sac.pt"),
+        ("scripts/train_td3.py", "checkpoints/td3.pt"),
+    ],
+)
+def test_colab_resolve_out_arg_defaults_per_trainer(script: str, expected: str):
+    assert colab_runner._resolve_out_arg(script, []) == expected
+    assert colab_runner._resolve_out_arg(script, ["--total-steps", "8"]) == expected
+
+
+@pytest.mark.parametrize("script", ["scripts/train.py", "scripts/train_sac.py", "scripts/train_td3.py"])
+def test_colab_resolve_out_arg_overrides(tmp_path: Path, script: str):
+    cfg_with_out = tmp_path / "with_out.yaml"
+    cfg_with_out.write_text("out: runs/from_config.pt\ntotal_steps: 8\n", encoding="utf-8")
+    cfg_without_out = tmp_path / "without_out.yaml"
+    cfg_without_out.write_text("total_steps: 8\n", encoding="utf-8")
+    default = colab_runner._resolve_out_arg(script, [])
+
+    assert colab_runner._resolve_out_arg(script, ["--out", "runs/a.pt"]) == "runs/a.pt"
+    assert colab_runner._resolve_out_arg(script, ["--out=runs/b.pt"]) == "runs/b.pt"
+    assert colab_runner._resolve_out_arg(script, ["--config", str(cfg_with_out)]) == "runs/from_config.pt"
+    assert colab_runner._resolve_out_arg(script, [f"--config={cfg_with_out}"]) == "runs/from_config.pt"
+    assert colab_runner._resolve_out_arg(script, ["--config", str(cfg_with_out), "--out", "runs/c.pt"]) == "runs/c.pt"
+    assert colab_runner._resolve_out_arg(script, ["--config", str(cfg_without_out)]) == default
+    assert colab_runner._resolve_out_arg(script, ["--config", str(tmp_path / "missing.yaml")]) == default
+
+
+def _save_actor_ckpt(
+    path: Path,
+    algo: str,
+    *,
+    obs_dim: int,
+    act_dim: int = 4,
+    history_len: int = 1,
+    layout_version: int = OBS_LAYOUT_VERSION,
+) -> None:
+    from so101_bowling.algos import build_actor
+
+    actor = build_actor(algo, obs_dim, act_dim, 8) if algo in ("sac", "td3") else Actor(obs_dim, act_dim, hidden=8)
+    torch.save(
+        {
+            "algo": algo,
+            "obs_layout_version": layout_version,
+            "history_len": history_len,
+            "obs_dim": obs_dim,
+            "act_dim": act_dim,
+            "args": {"hidden": 8, "history_len": history_len},
+            "actor_state_dict": actor.state_dict(),
+            "obs_mean": torch.zeros(obs_dim, dtype=torch.float32),
+            "obs_std": torch.ones(obs_dim, dtype=torch.float32),
+        },
+        path,
+    )
+
+
+@pytest.fixture(scope="module")
+def bench_base_env():
+    env = SO101BowlingEnv(dr=False)
+    yield env
+    env.close()
+
+
+@pytest.mark.parametrize(
+    ("algo", "history_len", "actor_cls_name"),
+    [
+        ("ppo", 1, "Actor"),
+        ("ppo_history", 4, "Actor"),
+        ("sac", 1, "SquashedActor"),
+        ("td3", 1, "DeterministicActor"),
+    ],
+)
+def test_benchmark_load_checkpoint_policy_via_load_any_actor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bench_base_env: SO101BowlingEnv,
+    algo: str,
+    history_len: int,
+    actor_cls_name: str,
+):
+    obs_dim = ACTOR_OBS_DIM * history_len
+    ckpt = tmp_path / f"{algo}.pt"
+    _save_actor_ckpt(ckpt, algo, obs_dim=obs_dim, history_len=history_len)
+
+    calls: list[tuple[Path, int | None]] = []
+
+    def _spy(path, *, expected_layout_version=None):
+        calls.append((Path(path), expected_layout_version))
+        return load_any_actor(path, expected_layout_version=expected_layout_version)
+
+    monkeypatch.setattr(benchmark, "load_any_actor", _spy)
+    got_algo, got_hist, actor, mean, std = benchmark._load_checkpoint_policy(ckpt, bench_base_env)
+
+    assert calls == [(ckpt, OBS_LAYOUT_VERSION)]
+    assert (got_algo, got_hist) == (algo, history_len)
+    assert type(actor).__name__ == actor_cls_name
+    assert mean.dtype == std.dtype == np.float32
+    assert mean.shape == std.shape == (obs_dim,)
+    assert actor.act(np.zeros(obs_dim, dtype=np.float32), mean, std).shape == (4,)
+
+
+@pytest.mark.parametrize("algo", ["ppo", "ppo_history", "sac", "td3"])
+def test_benchmark_load_checkpoint_policy_rejects_mismatches(
+    tmp_path: Path, bench_base_env: SO101BowlingEnv, algo: str
+):
+    history_len = 2 if algo == "ppo_history" else 1
+
+    bad_obs = tmp_path / "bad_obs.pt"
+    _save_actor_ckpt(bad_obs, algo, obs_dim=ACTOR_OBS_DIM * history_len + 1, history_len=history_len)
+    with pytest.raises(ValueError, match="obs_mean/obs_std shape"):
+        benchmark._load_checkpoint_policy(bad_obs, bench_base_env)
+
+    bad_act = tmp_path / "bad_act.pt"
+    _save_actor_ckpt(bad_act, algo, obs_dim=ACTOR_OBS_DIM * history_len, act_dim=3, history_len=history_len)
+    with pytest.raises(ValueError, match=r"act_dim=3 != env 4"):
+        benchmark._load_checkpoint_policy(bad_act, bench_base_env)
+
+    bad_layout = tmp_path / "bad_layout.pt"
+    _save_actor_ckpt(
+        bad_layout, algo, obs_dim=ACTOR_OBS_DIM * history_len, history_len=history_len, layout_version=999
+    )
+    with pytest.raises(ValueError, match="obs_layout_version"):
+        benchmark._load_checkpoint_policy(bad_layout, bench_base_env)
+
+
+def test_benchmark_load_checkpoint_policy_rejects_history_len_obs_mismatch(
+    tmp_path: Path, bench_base_env: SO101BowlingEnv
+):
+    # obs_dim matches a single frame but history_len=4 expects 4 stacked frames.
+    ckpt = tmp_path / "hist_mismatch.pt"
+    _save_actor_ckpt(ckpt, "ppo_history", obs_dim=ACTOR_OBS_DIM, history_len=4)
+    with pytest.raises(ValueError, match="history_len=4"):
+        benchmark._load_checkpoint_policy(ckpt, bench_base_env)
+
+
+def test_so101_camera_mjcf_has_no_backlash_or_empty_equality():
+    import xml.etree.ElementTree as ET
+
+    import mujoco
+
+    from so101_bowling.assets import build_scene_xml
+
+    cfg = load_config()
+    mjcf = Path(__file__).resolve().parents[1] / "assets" / "so101" / "so101_new_calib_camera.xml"
+    assert cfg.robot.mjcf_path == "assets/so101/so101_new_calib_camera.xml"
+
+    root = ET.parse(mjcf).getroot()
+    assert [d for d in root.iter("default") if d.get("class") == "backlash"] == []
+    assert root.find("equality") is None
+    assert [e for e in root.iter() if e.get("class") == "backlash"] == []
+
+    model = mujoco.MjModel.from_xml_string(build_scene_xml(cfg))
+    assert model.neq == 0
+    assert model.nu == 6
+    data = mujoco.MjData(model)
+    mujoco.mj_step(model, data)
+    assert np.isfinite(data.qpos).all()

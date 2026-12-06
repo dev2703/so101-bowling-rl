@@ -10,6 +10,7 @@ from so101_bowling.env import (
     actor_obs_dim,
     critic_obs_dim,
 )
+from so101_bowling.policy import ActorHistoryWrapper
 from so101_bowling.scorer import DeliveryPhase, DeliveryScorer, ScorerConfig
 
 __all__ = [
@@ -24,6 +25,7 @@ __all__ = [
     "SCENE_PRESETS",
     "actor_obs_dim",
     "critic_obs_dim",
+    "ActorHistoryWrapper",
     "DeliveryScorer",
     "ScorerConfig",
     "DeliveryPhase",

@@ -27,10 +27,6 @@
            assuming that the servo proportional gain is set to 16. -->
       <position kp="998.22" kv="2.731" forcerange="-2.94 2.94"/>
     </default>
-    <default class="backlash">
-      <!-- +/- 0.5° of backlash -->
-      <joint damping="0.01" frictionloss="0" armature="0.01" limited="true" range="-0.008726646259971648 0.008726646259971648"/>
-    </default>
   </default>
   <worldbody>
     <!-- Link base -->
@@ -180,5 +176,4 @@
     <position class="sts3215" name="wrist_roll" joint="wrist_roll" forcerange="-3.35 3.35" ctrlrange="-2.74385 2.84121"/>
     <position class="sts3215" name="gripper" joint="gripper" forcerange="-3.35 3.35" ctrlrange="-0.17453 1.74533"/>
   </actuator>
-  <equality/>
 </mujoco>
