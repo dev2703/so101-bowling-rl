@@ -1039,16 +1039,17 @@ class SO101BowlingEnv(gym.Env):
             snap.paddle_pos, applied_delta / scale, self._prev_delta / scale
         )
         q_now = self.data.qpos[self.ids.active_qpos_addrs]
-        track_err = ctrl_target - q_now
+        cmd_err = self._cmd_target - q_now
+        ctrl_err = ctrl_target - q_now
         hw = self._hw
         hw["steps"] += 1
-        hw["peak_err"] = max(hw["peak_err"], float(np.abs(track_err).max()))
-        hw["sq_err"] += float(track_err @ track_err)
+        hw["peak_err"] = max(hw["peak_err"], float(np.abs(cmd_err).max()))
+        hw["sq_err"] += float(cmd_err @ cmd_err)
         hw["stall_ticks"] += bool(
-            np.abs(track_err).max() > _TRACK_STALL_ERR and np.abs(q_now - q_prev).max() < _TRACK_STALL_MOVE
+            np.abs(ctrl_err).max() > _TRACK_STALL_ERR and np.abs(q_now - q_prev).max() < _TRACK_STALL_MOVE
         )
         if self.cfg.reward.w_tracking_err > 0.0:
-            reward -= self.cfg.reward.w_tracking_err * float(np.linalg.norm(track_err))
+            reward -= self.cfg.reward.w_tracking_err * float(np.linalg.norm(cmd_err))
         self._prev_delta = applied_delta
 
         info: dict = {}

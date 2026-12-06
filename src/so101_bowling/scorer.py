@@ -156,7 +156,10 @@ class DeliveryScorer:
             miss = np.abs(self.u_aim[0] * rel[:, 1] - self.u_aim[1] * rel[:, 0])
             if (miss > cfg.ball_radius + cfg.pin_belly_radius).all():
                 # The centroid ray threads between pins (e.g. a split): aim at the pins themselves.
-                self._aim_dirs = list(rel / np.linalg.norm(rel, axis=1, keepdims=True))
+                norms = np.linalg.norm(rel, axis=1, keepdims=True)
+                valid = norms[:, 0] > 0.0
+                if valid.any():
+                    self._aim_dirs = list(rel[valid] / norms[valid])
         self.p_stage[:2] -= (cfg.ball_radius + cfg.staging_clearance_m) * self.u_aim
         up = np.asarray(pin_init_up_vectors, dtype=float)
         self.pin_init_up_vectors = up / np.linalg.norm(up, axis=1, keepdims=True)
