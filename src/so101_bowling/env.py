@@ -965,7 +965,7 @@ class SO101BowlingEnv(gym.Env):
             target = out.copy()
         if self._elbow_sag > 0.0 and target[_ELBOW] < q[_ELBOW]:
             # Lifting against gravity: the elbow stalls short of the commanded lift by the droop.
-            sagged = min(q[_ELBOW], target[_ELBOW] + self._elbow_sag)
+            sagged = min(float(self.q_max[_ELBOW]), float(target[_ELBOW] + self._elbow_sag))
             hw["max_sag"] = max(hw["max_sag"], float(sagged - target[_ELBOW]))
             target = target.copy()
             target[_ELBOW] = sagged
@@ -1045,11 +1045,13 @@ class SO101BowlingEnv(gym.Env):
         hw["steps"] += 1
         hw["peak_err"] = max(hw["peak_err"], float(np.abs(cmd_err).max()))
         hw["sq_err"] += float(cmd_err @ cmd_err)
-        hw["stall_ticks"] += bool(
-            np.abs(ctrl_err).max() > _TRACK_STALL_ERR and np.abs(q_now - q_prev).max() < _TRACK_STALL_MOVE
-        )
+        hw["stall_ticks"] += int(bool(np.any(
+            (np.abs(ctrl_err) > _TRACK_STALL_ERR) & (np.abs(q_now - q_prev) < _TRACK_STALL_MOVE)
+        )))
         if self.cfg.reward.w_tracking_err > 0.0:
-            reward -= self.cfg.reward.w_tracking_err * float(np.linalg.norm(cmd_err))
+            track_cost = self.cfg.reward.w_tracking_err * float(np.linalg.norm(cmd_err))
+            reward -= track_cost
+            self.scorer.record_cost_penalty(track_cost)
         self._prev_delta = applied_delta
 
         info: dict = {}

@@ -364,6 +364,10 @@ class DeliveryScorer:
         timed_out = coast_elapsed_s >= self.config.max_coast_s
         return timed_out, timed_out
 
+    def record_cost_penalty(self, cost: float) -> None:
+        """Accumulate an external per-step cost (positive magnitude) into episode cost_reward."""
+        self._ep_cost_reward -= float(cost)
+
     def finalize_episode(self, final_snap: SubstepSnapshot, unresolved_motion: bool) -> EpisodeOutcome:
         if self._latest_t is None or final_snap.t > self._latest_t:
             self.update_substep(final_snap)
@@ -399,13 +403,12 @@ class DeliveryScorer:
             wobble = int(np.count_nonzero(self.pin_wobbled & ~full_mask))
             credited = full
             bins = np.floor(np.clip(self.pin_peak_tilt_deg, 0.0, 45.0) / 5.0)
+            pin_scale = (3.0 / max(1, self.n_active)) if cfg.normalize_pin_reward else 1.0
             partial_pin_reward = float(
                 np.sum(np.where(self.pin_impacted & ~full_mask, cfg.w_partial_tilt * (bins / 9.0), 0.0))
-            )
+            ) * pin_scale
             strike = self.n_active > 0 and credited == self.n_active
-            pin_credit = cfg.r_pin_credit
-            if cfg.normalize_pin_reward:
-                pin_credit *= 3.0 / max(1, self.n_active)
+            pin_credit = cfg.r_pin_credit * pin_scale
             pin_reward = pin_credit * credited + (cfg.r_strike_bonus if strike else 0.0) + partial_pin_reward
         elif self.phase == DeliveryPhase.INVALID:
             penalty = cfg.r_soft_fault_penalty if reason in SOFT_FAULT_REASONS else cfg.r_illegal_penalty
