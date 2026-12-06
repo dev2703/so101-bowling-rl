@@ -162,7 +162,7 @@ def _analyze_joint_steps(
     dt_fallback: float,
     step_thresh_rad: float,
 ) -> dict[str, Any]:
-    """Identify clean step commands (|d_target| >= step_thresh_rad held >= 4 ticks) and measure response."""
+    """Identify clean step commands (|d_target| >= step_thresh_rad held >= 8 ticks) and measure response."""
     n = len(tgt)
     dead_ticks_list: list[float] = []
     t90_list: list[float] = []
@@ -182,7 +182,7 @@ def _analyze_joint_steps(
         while s1 < n and abs(float(tgt[s1] - tgt[s0])) <= 1e-4:
             s1 += 1
         seg_len = s1 - s0
-        if seg_len < 4:
+        if seg_len < 8:
             idx = s1
             continue
 
@@ -200,37 +200,49 @@ def _analyze_joint_steps(
         if dead is not None:
             dead_ticks_list.append(float(dead))
 
-        tail = min(10, max(1, seg_len // 3))
-        steady_q = float(np.mean(q_seg[-tail:]))
-        steady_err = float(tgt[s0]) - steady_q
-        if d_tgt > 0.0:
-            pos_errs.append(steady_err)
-        else:
-            neg_errs.append(steady_err)
-
+        tail = min(10, max(3, seg_len // 3))
+        tail_seg = q_seg[-tail:]
+        steady_q = float(np.mean(tail_seg))
         span = steady_q - q0
-        if abs(span) > max(0.01, 0.2 * step_thresh_rad):
-            t_base = float(t[s0 - 1]) if len(t) == n else (s0 - 1) * dt_fallback
-            prev_t = 0.0
-            prev_frac = 0.0
-            t90: float | None = None
-            for k, val in enumerate(q_seg):
-                cur_t = float(t[s0 + k]) - t_base if len(t) == n else (k + 1) * dt_fallback
-                if cur_t <= 0.0:
-                    cur_t = (k + 1) * dt_fallback
-                cur_frac = (float(val) - q0) / span
-                if cur_frac >= 0.9:
-                    denom = cur_frac - prev_frac
-                    alpha = (0.9 - prev_frac) / denom if abs(denom) > 1e-9 else 1.0
-                    alpha = min(1.0, max(0.0, alpha))
-                    t90 = prev_t + alpha * (cur_t - prev_t)
-                    break
-                prev_t = cur_t
-                prev_frac = cur_frac
-            if t90 is not None:
-                t90_list.append(float(t90))
-                dead_s = (dead if dead is not None else 0) * dt_fallback
-                tau_list.append(max(0.0, float(t90 - dead_s) / math.log(10.0)))
+        tail_ptp = float(np.max(tail_seg) - np.min(tail_seg))
+        settled = tail_ptp <= max(0.005, 0.05 * abs(span))
+
+        if settled:
+            steady_err = float(tgt[s0]) - steady_q
+            if d_tgt > 0.0:
+                pos_errs.append(steady_err)
+            else:
+                neg_errs.append(steady_err)
+
+            if abs(span) > max(0.01, 0.2 * step_thresh_rad):
+                t_base = float(t[s0 - 1]) if len(t) == n else (s0 - 1) * dt_fallback
+                prev_t = 0.0
+                prev_frac = 0.0
+                t90: float | None = None
+                for k, val in enumerate(q_seg):
+                    cur_t = float(t[s0 + k]) - t_base if len(t) == n else (k + 1) * dt_fallback
+                    if cur_t <= 0.0:
+                        cur_t = (k + 1) * dt_fallback
+                    cur_frac = (float(val) - q0) / span
+                    if cur_frac >= 0.9:
+                        denom = cur_frac - prev_frac
+                        alpha = (0.9 - prev_frac) / denom if abs(denom) > 1e-9 else 1.0
+                        alpha = min(1.0, max(0.0, alpha))
+                        t90 = prev_t + alpha * (cur_t - prev_t)
+                        break
+                    prev_t = cur_t
+                    prev_frac = cur_frac
+                if t90 is not None:
+                    t90_list.append(float(t90))
+                    if dead is not None and dead > 0:
+                        dead_s = (
+                            float(t[s0 + dead - 1] - t_base)
+                            if (len(t) == n and float(t[s0 + dead - 1] - t_base) > 0.0)
+                            else dead * dt_fallback
+                        )
+                    else:
+                        dead_s = 0.0
+                    tau_list.append(max(0.0, float(t90 - dead_s) / math.log(10.0)))
 
         idx = s1
 
@@ -291,9 +303,9 @@ def analyze_real_npz(path: Path, *, step_thresh_rad: float = 0.03) -> dict[str, 
         for j_idx, j_name in enumerate(ACTIVE_JOINTS):
             if n_ticks == 0 or j_idx >= n_active:
                 active_joints[j_name] = {
-                    "rms_err_rad": 0.0,
-                    "peak_err_rad": 0.0,
-                    "mean_signed_err_rad": 0.0,
+                    "rms_err_rad": None,
+                    "peak_err_rad": None,
+                    "mean_signed_err_rad": None,
                     "stiction_stall_ticks": 0,
                     "step_count": 0,
                 }
@@ -325,11 +337,11 @@ def analyze_real_npz(path: Path, *, step_thresh_rad: float = 0.03) -> dict[str, 
 
         if n_ticks > 0 and n_active > 0:
             err_all = target[:n_ticks, :n_active] - q_real[:n_ticks, :n_active]
-            overall_rms = float(np.sqrt(np.mean(err_all**2)))
-            overall_peak = float(np.max(np.abs(err_all)))
+            overall_rms: float | None = float(np.sqrt(np.mean(err_all**2)))
+            overall_peak: float | None = float(np.max(np.abs(err_all)))
         else:
-            overall_rms = 0.0
-            overall_peak = 0.0
+            overall_rms = None
+            overall_peak = None
         total_stall = int(sum(m["stiction_stall_ticks"] for m in active_joints.values()))
 
         out: dict[str, Any] = {
@@ -443,7 +455,10 @@ def build_report(
             "n_real_sessions": len(real_sessions),
             "n_real_faults": sum(1 for s in real_sessions if s.get("fault")),
             "best_benchmark": best_bench,
-            "max_real_peak_err_rad": max((s["overall_peak_err_rad"] for s in real_sessions), default=0.0),
+            "max_real_peak_err_rad": max(
+                (s["overall_peak_err_rad"] for s in real_sessions if s.get("overall_peak_err_rad") is not None),
+                default=0.0,
+            ),
         },
     }
 
@@ -585,7 +600,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.append(
                 f"| {s['name']} | {s['mode']} | {s['n_ticks']} | {s['duration_s']:.2f} | "
                 f"{'YES' if s['fault'] else 'no'} | {'YES' if s['interrupted'] else 'no'} | "
-                f"{s['overall_rms_err_rad']:.4f} | {s['overall_peak_err_rad']:.4f} | "
+                f"{_fmt_opt(s.get('overall_rms_err_rad'), '.4f')} | {_fmt_opt(s.get('overall_peak_err_rad'), '.4f')} | "
                 f"{s['total_stiction_stall_ticks']} | {sim_rms} | {outcome} |"
             )
 
@@ -615,8 +630,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         for s in real_sessions:
             for j_name, jm in s.get("active_joints", {}).items():
                 lines.append(
-                    f"| {s['name']} | {j_name} | {jm['rms_err_rad']:.4f} | {jm['peak_err_rad']:.4f} | "
-                    f"{jm['mean_signed_err_rad']:+.4f} | {jm['stiction_stall_ticks']} | "
+                    f"| {s['name']} | {j_name} | {_fmt_opt(jm.get('rms_err_rad'), '.4f')} | "
+                    f"{_fmt_opt(jm.get('peak_err_rad'), '.4f')} | "
+                    f"{_fmt_opt(jm.get('mean_signed_err_rad'), '+.4f')} | {jm['stiction_stall_ticks']} | "
                     f"{jm.get('step_count', 0)} | {_fmt_opt(jm.get('median_dead_ticks'), '.1f')} | "
                     f"{_fmt_opt(jm.get('median_t90_s'), '.3f')} | {_fmt_opt(jm.get('median_tau_s'), '.3f')} | "
                     f"{_fmt_opt(jm.get('pos_dir_steady_err_rad'), '+.4f')} | "
@@ -821,19 +837,34 @@ def render_html(report: dict[str, Any]) -> str:
             pts = sorted((float(m.get("tau", k)), float(m.get("strike", 0.0))) for k, m in lag.items())
             lag_series.append((Path(str(r.get("checkpoint", ""))).name, pts))
 
-    joint_cats = list(ACTIVE_JOINTS)
+    joint_cats: list[str] = []
     rms_vals: list[float] = []
     peak_vals: list[float] = []
-    if real_sessions:
-        for j in joint_cats:
-            rms_vals.append(float(np.mean([s["active_joints"][j]["rms_err_rad"] for s in real_sessions])))
-            peak_vals.append(float(np.max([s["active_joints"][j]["peak_err_rad"] for s in real_sessions])))
+    for j in ACTIVE_JOINTS:
+        j_rms = [
+            float(s["active_joints"][j]["rms_err_rad"])
+            for s in real_sessions
+            if s.get("active_joints", {}).get(j, {}).get("rms_err_rad") is not None
+        ]
+        j_peak = [
+            float(s["active_joints"][j]["peak_err_rad"])
+            for s in real_sessions
+            if s.get("active_joints", {}).get(j, {}).get("peak_err_rad") is not None
+        ]
+        if j_rms and j_peak:
+            joint_cats.append(j)
+            rms_vals.append(float(np.mean(j_rms)))
+            peak_vals.append(float(np.max(j_peak)))
 
-    real_err_svg = _svg_bar_chart(
-        "Real-Robot Per-Joint Tracking Error",
-        joint_cats,
-        [("Mean RMS (rad)", rms_vals), ("Max Peak (rad)", peak_vals)] if rms_vals else [],
-        y_label="Error (rad)",
+    real_err_svg = (
+        _svg_bar_chart(
+            "Real-Robot Per-Joint Tracking Error",
+            joint_cats,
+            [("Mean RMS (rad)", rms_vals), ("Max Peak (rad)", peak_vals)],
+            y_label="Error (rad)",
+        )
+        if rms_vals
+        else ""
     )
 
     sag_cats = [Path(str(r.get("checkpoint", ""))).name for r in all_results if r.get("DR_heldout", {}).get("hw_metrics")]
@@ -858,7 +889,7 @@ def render_html(report: dict[str, Any]) -> str:
         charts.append(bench_pins_svg)
     if lag_series:
         charts.append(_svg_line_chart("Lag Stress Strike Rate vs Tau", lag_series, x_label="Servo Tau (s)", y_label="Strike", y_min=0.0, y_max=1.0))
-    if real_sessions:
+    if real_err_svg:
         charts.append(real_err_svg)
     if sag_cats:
         charts.append(sag_svg)
@@ -870,11 +901,12 @@ def render_html(report: dict[str, Any]) -> str:
     real_rows = ""
     for s in real_sessions:
         real_rows += (
-            f"<tr><td>{html.escape(s['name'])}</td><td>{html.escape(s['mode'])}</td>"
-            f"<td>{s['n_ticks']}</td><td>{s['duration_s']:.2f}</td>"
-            f"<td>{'YES' if s['fault'] else 'no'}</td>"
-            f"<td>{s['overall_rms_err_rad']:.4f}</td><td>{s['overall_peak_err_rad']:.4f}</td>"
-            f"<td>{s['total_stiction_stall_ticks']}</td></tr>"
+            f"<tr><td>{html.escape(str(s.get('name', '')))}</td><td>{html.escape(str(s.get('mode', '')))}</td>"
+            f"<td>{html.escape(str(s.get('n_ticks', 0)))}</td><td>{float(s.get('duration_s', 0.0)):.2f}</td>"
+            f"<td>{'YES' if s.get('fault') else 'no'}</td>"
+            f"<td>{_fmt_opt(s.get('overall_rms_err_rad'), '.4f')}</td>"
+            f"<td>{_fmt_opt(s.get('overall_peak_err_rad'), '.4f')}</td>"
+            f"<td>{html.escape(str(s.get('total_stiction_stall_ticks', 0)))}</td></tr>"
         )
     real_table = (
         "<h2>Real-Robot Sessions</h2>"
@@ -892,10 +924,10 @@ def render_html(report: dict[str, Any]) -> str:
         name = Path(str(r.get("checkpoint", ""))).name
         bench_rows += (
             f"<tr><td>{html.escape(name)}</td><td>{html.escape(str(r.get('algo', '-')))}</td>"
-            f"<td>{r.get('history_len', 1)}</td>"
-            f"<td>{nodr.get('strike_rate', 0.0):.2f}</td><td>{nodr.get('mean_pins', 0.0):.2f}</td>"
-            f"<td>{dr.get('legal_rate', 0.0):.2f}</td><td>{dr.get('strike_rate', 0.0):.2f}</td>"
-            f"<td>{dr.get('mean_pins', 0.0):.2f}</td><td>{dr.get('mean_return', 0.0):.2f}</td></tr>"
+            f"<td>{html.escape(str(r.get('history_len', 1)))}</td>"
+            f"<td>{float(nodr.get('strike_rate', 0.0)):.2f}</td><td>{float(nodr.get('mean_pins', 0.0)):.2f}</td>"
+            f"<td>{float(dr.get('legal_rate', 0.0)):.2f}</td><td>{float(dr.get('strike_rate', 0.0)):.2f}</td>"
+            f"<td>{float(dr.get('mean_pins', 0.0)):.2f}</td><td>{float(dr.get('mean_return', 0.0)):.2f}</td></tr>"
         )
     bench_table = (
         "<h2>Benchmark Summary</h2>"
@@ -926,9 +958,9 @@ def render_html(report: dict[str, Any]) -> str:
   <h1>SO-101 Sim-to-Real Telemetry Report</h1>
   <div class="meta">
     Generated: {html.escape(str(report.get("generated_at", "")))} |
-    Train runs: {summary.get("n_train_runs", len(train_runs))} |
-    Benchmarks: {summary.get("n_benchmarks", len(benchmarks))} |
-    Real sessions: {summary.get("n_real_sessions", len(real_sessions))} (faults: {summary.get("n_real_faults", 0)})
+    Train runs: {html.escape(str(summary.get("n_train_runs", len(train_runs))))} |
+    Benchmarks: {html.escape(str(summary.get("n_benchmarks", len(benchmarks))))} |
+    Real sessions: {html.escape(str(summary.get("n_real_sessions", len(real_sessions))))} (faults: {html.escape(str(summary.get("n_real_faults", 0)))})
   </div>
   <div class="grid">
     {chart_cards}

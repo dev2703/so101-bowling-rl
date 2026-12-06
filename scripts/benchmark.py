@@ -271,11 +271,19 @@ def _eval_env(
 
     for ep in range(episodes):
         reset_opts: dict[str, str] = {}
-        if presets:
-            reset_opts["preset"] = presets[ep % len(presets)]
-        if start_poses:
-            reset_opts["start_pose"] = start_poses[ep % len(start_poses)]
-        obs, _ = env.reset(seed=seed + ep, options=reset_opts or None)
+        if presets and start_poses:
+            pose_idx = ep % len(start_poses)
+            cycle_idx = ep // len(start_poses)
+            reset_opts["start_pose"] = start_poses[pose_idx]
+            reset_opts["preset"] = presets[cycle_idx % len(presets)]
+            ep_seed = seed + cycle_idx
+        else:
+            if presets:
+                reset_opts["preset"] = presets[ep % len(presets)]
+            if start_poses:
+                reset_opts["start_pose"] = start_poses[ep % len(start_poses)]
+            ep_seed = seed + ep
+        obs, _ = env.reset(seed=ep_seed, options=reset_opts or None)
         done = False
         ep_ret = 0.0
         info: dict[str, Any] = {}
@@ -377,13 +385,13 @@ def _format_markdown(results: list[dict[str, Any]], lag_taus: list[float]) -> st
                 continue
             name = Path(r["checkpoint"]).name
             lines.append(
-                f"| {name} | {hw['mean_peak_tracking_err_rad']:.3f} | "
-                f"{hw['mean_rms_tracking_err_rad']:.3f} | "
-                f"{hw['mean_backlash_deadband_ticks']:.1f} | "
-                f"{hw['mean_backlash_lost_motion_rad']:.4f} | "
-                f"{hw['mean_stiction_stall_ticks']:.1f} | "
-                f"{hw['mean_max_elbow_sag_rad']:.3f} | "
-                f"{hw['mean_action_saturation_rate']:.3f} |"
+                f"| {name} | {hw.get('mean_peak_tracking_err_rad', 0.0):.3f} | "
+                f"{hw.get('mean_rms_tracking_err_rad', 0.0):.3f} | "
+                f"{hw.get('mean_backlash_deadband_ticks', 0.0):.1f} | "
+                f"{hw.get('mean_backlash_lost_motion_rad', 0.0):.4f} | "
+                f"{hw.get('mean_stiction_stall_ticks', 0.0):.1f} | "
+                f"{hw.get('mean_max_elbow_sag_rad', 0.0):.3f} | "
+                f"{hw.get('mean_action_saturation_rate', 0.0):.3f} |"
             )
     if any("StartPoses" in r and r["StartPoses"] for r in results):
         lines.extend([
@@ -492,7 +500,8 @@ def run_benchmark(
                 entry["LagStress"] = lag_metrics
             if eval_start_poses:
                 poses = tuple(ws_cfg.dr.start_pose_presets) or tuple(START_POSE_PRESETS.keys())
-                pose_episodes = max(len(poses), nodr_episodes)
+                eps_per_pose = max(1, math.ceil(nodr_episodes / len(poses)))
+                pose_episodes = len(poses) * eps_per_pose
                 pose_env = _wrap_for_history(SO101BowlingEnv(cfg=ws_cfg, dr=False), history_len)
                 try:
                     pose_metrics, _ = _eval_env(
