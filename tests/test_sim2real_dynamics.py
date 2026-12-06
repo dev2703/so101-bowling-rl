@@ -398,7 +398,7 @@ def _count_stalls(env: SO101BowlingEnv, actions) -> int:
         assert not done
         q = _q(env)
         ctrl_err = _ctrl(env) - q  # no delay, lag or servo stage: ctrl is the commanded target
-        ticks += bool(np.abs(ctrl_err).max() > 0.02 and np.abs(q - q_prev).max() < 0.002)
+        ticks += bool(np.any((np.abs(ctrl_err) > 0.02) & (np.abs(q - q_prev) < 0.002)))
     return ticks
 
 
@@ -427,6 +427,26 @@ def test_stiction_stall_ticks_track_frictionloss_resisting_small_offsets() -> No
     )
 
 
+def test_stiction_stall_is_detected_per_joint_while_another_joint_moves() -> None:
+    env = _hw_env(joint_forcerange_scale=(0.3, 0.3))
+    env.reset(seed=0)
+    # Only the pan joint sticks; the elbow stays free to move.
+    env.model.dof_frictionloss[env.ids.active_qvel_addrs[0]] *= 50.0
+    new_ticks = old_ticks = masked = 0
+    for a in [_act(0.3, 0, -0.5, 0)] * 2 + [_act(0, 0, -0.5, 0)] * 6:
+        q_prev = _q(env)
+        _, _, done, _, _ = env.step(a)
+        assert not done
+        q = _q(env)
+        ctrl_err, moved = _ctrl(env) - q, np.abs(q - q_prev)
+        new_ticks += bool(np.any((np.abs(ctrl_err) > 0.02) & (moved < 0.002)))
+        old_ticks += bool(np.abs(ctrl_err).max() > 0.02 and moved.max() < 0.002)
+        masked += bool(abs(ctrl_err[0]) > 0.02 and moved[0] < 0.002 and moved[ELBOW] > 0.002)
+    # A stalled pan is counted even on ticks where the elbow is visibly moving.
+    assert masked > 0
+    assert old_ticks < new_ticks == env._hw_metrics()["stiction_stall_ticks"]
+
+
 # ---------------------------------------------------------------- 6. elbow sag
 
 
@@ -444,12 +464,21 @@ def test_elbow_sag_stalls_lifting_targets_but_tracks_lowering() -> None:
         twin.step(_act(0, 0, a, 0))
         cmd = env._cmd_target
         assert cmd[ELBOW] < q_pre[ELBOW]
-        assert _ctrl(env)[ELBOW] == pytest.approx(min(q_pre[ELBOW], cmd[ELBOW] + sag), abs=1e-12)
+        assert _ctrl(env)[ELBOW] == pytest.approx(min(env.q_max[ELBOW], cmd[ELBOW] + sag), abs=1e-12)
         np.testing.assert_array_equal(np.delete(_ctrl(env), ELBOW), np.delete(cmd, ELBOW))
         np.testing.assert_array_equal(_ctrl(twin), twin._cmd_target)
     assert (env._cmd_target - _q(env))[ELBOW] == pytest.approx(-sag, abs=0.01)
     assert abs((twin._cmd_target - _q(twin))[ELBOW]) < 0.005
     assert env._hw_metrics()["max_elbow_sag_rad"] == pytest.approx(sag)
+
+    # Overshoot past the droop line (cmd < q < cmd + sag): the goal pulls back to cmd + sag, not latched at q.
+    _nudge_elbow(env, env._cmd_target[ELBOW] + 0.5 * sag)
+    q_nudged = _q(env)[ELBOW]
+    env.step(_act(0, 0, 0, 0))
+    cmd = env._cmd_target
+    assert cmd[ELBOW] < q_nudged < cmd[ELBOW] + sag < env.q_max[ELBOW]
+    assert _ctrl(env)[ELBOW] == pytest.approx(cmd[ELBOW] + sag, abs=1e-12)
+    assert _ctrl(env)[ELBOW] - q_nudged > 0.4 * sag
 
     # Lowering the elbow (target above the current angle) tracks the command exactly.
     env.reset(seed=0)
@@ -465,6 +494,51 @@ def test_elbow_sag_stalls_lifting_targets_but_tracks_lowering() -> None:
         env.step(_act(0, 0, -1, 0))
     _, info = _run_to_end(env, _act(0, 0, 0, 0))
     assert 0.0 < info["hw_metrics"]["max_elbow_sag_rad"] <= sag + 1e-12
+
+
+def _nudge_elbow(env: SO101BowlingEnv, angle: float) -> None:
+    """Teleport the elbow to ``angle`` at rest (simulates an overshoot past the droop line)."""
+    env.data.qpos[env.ids.active_qpos_addrs[ELBOW]] = angle
+    env.data.qvel[env.ids.active_qvel_addrs[ELBOW]] = 0.0
+    mujoco.mj_forward(env.model, env.data)
+
+
+def test_elbow_sag_applies_after_backlash_without_corrupting_lash_state() -> None:
+    lash, sag = 0.02, 0.05
+    env = _hw_env(joint_backlash_range_rad=(lash, lash), elbow_sag_range_rad=(sag, sag))
+    env.reset(seed=0)
+    assert np.array_equal(env._backlash_b, np.full(4, lash)) and env._elbow_sag == sag
+
+    def step_and_check(a: np.ndarray) -> bool:
+        prev_out, q_pre = env._backlash_out.copy(), _q(env)
+        env.step(a)
+        cmd = env._cmd_target
+        gap = cmd - prev_out
+        out = np.where(np.abs(gap) > lash, cmd - lash * np.sign(gap), prev_out)
+        # The lash output is the pre-sag value: sag never leaks into the deadband state.
+        np.testing.assert_allclose(env._backlash_out, out, atol=1e-12)
+        ctrl = _ctrl(env)
+        np.testing.assert_array_equal(np.delete(ctrl, ELBOW), np.delete(env._backlash_out, ELBOW))
+        if out[ELBOW] < q_pre[ELBOW]:
+            assert ctrl[ELBOW] == pytest.approx(min(env.q_max[ELBOW], out[ELBOW] + sag), abs=1e-12)
+            assert ctrl[ELBOW] != env._backlash_out[ELBOW]
+            return True
+        assert ctrl[ELBOW] == env._backlash_out[ELBOW]
+        return False
+
+    sagged = sum(step_and_check(_act(0, 0, a, 0)) for a in [-1.0] * 3 + [0.0] * 8)
+    assert sagged > 0
+    assert env._backlash_out[ELBOW] == pytest.approx(env._cmd_target[ELBOW] + lash, abs=1e-12)
+
+    # Overshoot past the droop line of the lash output: the goal pulls back to out + sag.
+    out = env._backlash_out[ELBOW]
+    _nudge_elbow(env, out + 0.5 * sag)
+    q_nudged = _q(env)[ELBOW]
+    assert step_and_check(_act(0, 0, 0, 0))
+    out = env._backlash_out[ELBOW]
+    assert out < q_nudged < out + sag < env.q_max[ELBOW]
+    assert _ctrl(env)[ELBOW] == pytest.approx(out + sag, abs=1e-12)
+    assert _ctrl(env)[ELBOW] - q_nudged > 0.4 * sag
 
 
 def test_elbow_sag_range_is_sampled_per_episode() -> None:
@@ -673,13 +747,41 @@ def test_normalize_pin_reward_equalizes_strikes_across_rack_sizes(normalize: boo
         assert rewards == {n: pytest.approx(cfg.r_pin_credit * n + cfg.r_strike_bonus) for n in (1, 3, 6)}
 
 
+@pytest.mark.parametrize("normalize", [False, True])
+def test_normalize_pin_reward_equalizes_partial_wobble_across_rack_sizes(normalize: bool) -> None:
+    cfg = ScorerConfig(normalize_pin_reward=normalize)
+    tilt = 22.0  # wobble only: >= wobble_tilt_deg, < full_fall_tilt_deg, peak-tilt bin 4 (away from an edge)
+    assert cfg.wobble_tilt_deg <= tilt < cfg.full_fall_tilt_deg
+    per_pin = cfg.w_partial_tilt * 4.0 / 9.0
+    partial, pin = {}, {}
+    for n in (1, 3, 6):
+        active = np.zeros(6, dtype=bool)
+        active[:n] = True
+        scorer = DeliveryScorer(cfg)
+        t = _release(scorer, TRIANGLE_6, (1.0, 0.0), active=active)
+        for _ in range(25):
+            t += 0.002
+            scorer.update_substep(_snap(TRIANGLE_6, t, (0.53, 0.0), vel=(0.5, 0.0), hit=np.ones(6), tilt_deg=tilt))
+        out = scorer.finalize_episode(_snap(TRIANGLE_6, t + 0.002, (0.53, 0.0), tilt_deg=tilt), unresolved_motion=False)
+        assert out.legal_delivery and out.credited_pins == 0 and out.wobble_only_pins == n
+        assert out.pin_reward == pytest.approx(out.partial_pin_reward)
+        partial[n], pin[n] = out.partial_pin_reward, out.pin_reward
+    if normalize:
+        expected = 3.0 * per_pin
+        assert all(r == pytest.approx(expected) for r in partial.values()), partial
+        assert all(r == pytest.approx(expected) for r in pin.values()), pin
+    else:
+        assert partial == {n: pytest.approx(per_pin * n) for n in (1, 3, 6)}
+        assert pin == {n: pytest.approx(per_pin * n) for n in (1, 3, 6)}
+
+
 def test_w_tracking_err_penalizes_command_lag() -> None:
     w = 0.5
     cfg = _with_dr(load_config(), action_delay_steps_range=(1, 1))
     base, pen = SO101BowlingEnv(cfg), SO101BowlingEnv(_with_reward(cfg, w_tracking_err=w))
     base.reset(seed=2)
     pen.reset(seed=2)
-    total = 0.0
+    base_rewards, pen_rewards = [], []
     for a in ([_act(0.8, 0.4, -0.4, 0.4)] * 6 + [_act(0, 0, 0, 0)] * 4):
         _, r0, d0, _, _ = base.step(a)
         _, r1, d1, _, _ = pen.step(a)
@@ -687,8 +789,27 @@ def test_w_tracking_err_penalizes_command_lag() -> None:
         np.testing.assert_array_equal(_q(base), _q(pen))  # the penalty never touches physics
         lag = float(np.linalg.norm(pen._cmd_target - _q(pen)))
         assert r0 - r1 == pytest.approx(w * lag, rel=1e-9, abs=1e-12)
-        total += r0 - r1
-    assert total > 0.0
+        base_rewards.append(float(r0))
+        pen_rewards.append(float(r1))
+    assert sum(base_rewards) - sum(pen_rewards) > 0.0
+
+    # Run both to completion: the tracking penalty is recorded in the episode's cost_reward breakdown.
+    rest0, base_info = _run_to_end(base, _act(0, 0, 0, 0))
+    rest1, pen_info = _run_to_end(pen, _act(0, 0, 0, 0))
+    base_rewards += rest0
+    pen_rewards += rest1
+    assert len(base_rewards) == len(pen_rewards) and base_info["end_reason"] == pen_info["end_reason"]
+    base_out, pen_out = base_info["outcome"], pen_info["outcome"]
+    assert pen_out["total_terminal_reward"] == base_out["total_terminal_reward"]
+    for out, rewards in ((base_out, base_rewards), (pen_out, pen_rewards)):
+        parts = out["shaping_reward"] + out["contact_reward"] + out["cost_reward"] + out["total_terminal_reward"]
+        assert sum(rewards) == pytest.approx(parts, abs=1e-9)
+    # Coast physics runs inside the final step, so take the penalty from the reward difference.
+    total_track_penalty = sum(base_rewards) - sum(pen_rewards)
+    assert total_track_penalty > 0.0
+    assert pen_out["cost_reward"] == pytest.approx(base_out["cost_reward"] - total_track_penalty, abs=1e-9)
+    assert pen_out["shaping_reward"] == base_out["shaping_reward"]
+    assert pen_out["contact_reward"] == base_out["contact_reward"]
 
 
 def test_reward_options_flow_from_workspace_config_to_scorer() -> None:
