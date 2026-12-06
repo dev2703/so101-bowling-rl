@@ -52,30 +52,32 @@ uv run python scripts/benchmark.py --checkpoints checkpoints/ppo_best.pt checkpo
 
 All policies start every episode from the **Policy Home / Ready Pose** below (`configs/workspace.yaml` `robot.home_qpos`), measured from the base center (`x = 0, y = 0, z = 0` on the tabletop):
 
-```
+```text
+Side view (+X forward toward pins, +Z up), cm from base center:
 
-                       
-                       / \   
-                      /   \
-                     /     \ 
-                    /       \===[+]  
-            -------'              |
-             \                    v  (~7.5 cm behind ball)
-              \ 
-               \      
-                \                                              
-            +----               
-            | base  |                                 
-        +---+-------+---+                              
-        |=== C-clamp ===|                                 
-  ======+===============+========[====================]============+=====+======
- 
+                     (o) wrist (+7.3, z=+21.6)
+                    /   \   wrist_flex = +60.2 deg (+1.05 rad)
+        forearm    /     \
+        elbow     /       \   closed gripper = pusher paddle
+        =+60.2d  /         \===[+] paddle tip (+20.5, 0.0, +12.6)
+                /                |
+  elbow       (o)__              v  (~7.5 cm behind ball)
+  (-4.3,+14.7)     ‾‾--__  upper_arm: backward, ~15 deg above horizontal
+                         ‾‾(o) lift pivot (+6.9,+11.7)
+                           /                  ball (r=4.85cm)       pins
+                 +-------(o) pan base (+3.9,+6.2)    _---_            _   _
+                 |     base    |                   /     \          | | | |
+             +---+-------------+---+               |  O  |          | | | |
+             |===== C-clamp =======|               \     /          |_| |_|
+                                                    '---'           | | | |
+  ===========+=====================+====[====================]=======+=====+=====
+             x=0cm                      mousepad (x=8..42cm) x=28cm  x=62..72cm
 ```
 
 | Joint | `home_qpos` (rad) | Degrees / LeRobot | Physical Pose |
 |---|---:|---:|---|
 | `shoulder_pan` | `0.00` | `0.0 deg` | Facing straight downrange toward `(x=62cm, y=0)` |
-| `shoulder_lift` | `-1.55` | `-88.8 deg` | Upper arm leaned almost straight up/back over base (`elbow` at `x=-4.3 cm, z=14.7 cm`) |
+| `shoulder_lift` | `-1.55` | `-88.8 deg` | Upper arm points backward `~15 deg` above horizontal from lift pivot `(+6.9, +11.7) cm` to elbow `(-4.3, +14.7) cm` (`(+3.9, +6.2) cm` is the pan joint base) |
 | `elbow_flex` | `+1.05` | `+60.2 deg` | Forearm angled up & forward (`wrist` peak at `x=+7.3 cm, z=21.6 cm`) |
 | `wrist_flex` | `+1.05` | `+60.2 deg` | Closed gripper angled down/forward (`paddle` tip at `x=+20.5 cm, z=12.6 cm`) |
 | `wrist_roll` | `0.00` | `0.0 deg` | Gripper jaw flat/horizontal across lane |
@@ -89,19 +91,37 @@ All policies start every episode from the **Policy Home / Ready Pose** below (`c
 
 ## Real-Robot
 
+Dry runs (default, no hardware):
+
 ```bash
-# 1. Shadow: small +-0.15 rad steps per joint, compared against sim (confirm joint signs & lag here)
 uv run python scripts/run_real.py shadow
-uv run python scripts/run_real.py shadow --live --port /dev/tty.usbmodemXXXX
-
-# 2. Replay: roll out a dr=False policy (PPO, PPO-History, SAC, or TD3) and replay open-loop
-uv run python scripts/run_real.py replay --checkpoint checkpoints/ppo_best.pt \
-  --live --port /dev/tty.usbmodemXXXX --joint-signs 1,1,1,1,1
-
-# 3. Tandem: closed-loop policy in a sim twin kept in sync with the real/dry-run arm
-uv run python scripts/run_real.py tandem --checkpoint checkpoints/ppo_best.pt --fake-tau-s 0.085
-.venv/bin/mjpython scripts/run_real.py tandem --checkpoint checkpoints/ppo_best.pt \
-  --live --port /dev/tty.usbmodemXXXX --joint-signs 1,1,1,1,1 --gui --hold-gui-s 5
+# Tandem against a lagging, sagging fake arm; --gui is best for inspecting a rollout here
+.venv/bin/mjpython scripts/run_real.py tandem --checkpoint checkpoints/colab_wave2/ppo_hist_1m5_hard3_best.pt \
+  --fake-dead-ticks 1 --fake-tau-s 0.085 --fake-elbow-sag 0.046 --gui --hold-gui-s 5
 ```
 
-`--joint-signs` (5 comma-separated +-1 values) is required for live `replay`/`tandem`; determine them in `shadow` first. `--robot-id` selects the LeRobot calibration (default `aligned_follower`). Optional flags: `--max-tracking-err` (default `0.60` rad for live STS3215 lag), `--servo-p` (default `16`), `--workspace-config`, `--episodes`, and `--hold-gui-s`.
+Live run order:
+
+```bash
+# 1. Shadow: small +-0.15 rad steps per joint vs sim (confirm gains, elbow sag, and joint signs)
+uv run python scripts/run_real.py shadow --live --port /dev/tty.usbmodemXXXX --servo-p 32
+
+# 2. Replay: open-loop dr=False rollout; place the ball within +-1 cm of (28, 0) cm
+#    Optional smoothing / lag compensation: --interp-substeps 5 --lead-s 0.06
+uv run python scripts/run_real.py replay --checkpoint checkpoints/colab_wave2/ppo_hist_1m5_hard3_best.pt \
+  --live --port /dev/tty.usbmodemXXXX --joint-signs 1,1,1,1,1 --servo-p 32
+
+# 3. Tandem: closed-loop policy in a sim twin synced with the real arm (headless preferred when live)
+uv run python scripts/run_real.py tandem --checkpoint checkpoints/colab_wave2/ppo_hist_1m5_hard3_best.pt \
+  --live --port /dev/tty.usbmodemXXXX --joint-signs 1,1,1,1,1 --servo-p 32
+```
+
+`--joint-signs` (5 comma-separated +-1 values) is required for live `replay`/`tandem`; determine them in `shadow` first. `--robot-id` selects the LeRobot calibration (default `aligned_follower`).
+
+Optional flags:
+
+- All modes: `--max-tracking-err` (default `0.60` rad for live STS3215 lag), `--servo-p` (default `16`, range `1..64`), `--workspace-config`, `--max-ticks`, and the dry-run arm model `--fake-tau-s`, `--fake-dead-ticks`, `--fake-elbow-sag` (rad shortfall when the elbow lifts).
+- `replay`: `--interp-substeps` (commands per 50 ms policy step), `--lead-s` (velocity lead), `--elbow-ff` (rad, positive lifts the elbow). Every compensated waypoint is guard-checked before motion.
+- `tandem`: `--episodes`, `--reset-delay`, `--gui`, `--hold-gui-s`.
+
+Each run saves a `.npz` under `runs/real/` including `dwell_ms` (servo time between command and read), `ramp_*` telemetry, and `fault_reason` / `fault_traceback`.
