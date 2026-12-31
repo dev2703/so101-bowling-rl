@@ -18,7 +18,6 @@ from typing import Any
 
 import mujoco
 import numpy as np
-import torch
 
 from so101_bowling.assets import SceneEntityIds
 from so101_bowling.config import (
@@ -542,23 +541,20 @@ def load_validated_actor(
     out_dim = int(actor.mean.out_features if hasattr(actor, "mean") else actor.net[-2].out_features)
     if out_dim != act_dim:
         raise ValueError(f"Checkpoint expects {out_dim}D actions, but env expects {act_dim}D")
-    ckpt_args = torch.load(Path(ckpt_path), map_location="cpu", weights_only=True).get("args", {})
-    missing: list[str] = []
-    checks = (("max_action_rad", env.cfg.robot.max_action_rad), ("action_ema_alpha", env.cfg.robot.action_ema_alpha))
-    for key, env_val in checks:
-        val = ckpt_args.get(key) if isinstance(ckpt_args, Mapping) else None
-        if val is None:
-            missing.append(key)
-        elif not math.isclose(float(val), float(env_val), rel_tol=1e-6, abs_tol=1e-6):
-            raise ValueError(f"Checkpoint args[{key!r}]={val} != workspace config {env_val}")
-    if missing:
+    trained = meta["workspace"]
+    if trained is None:
         print(
-            f"WARNING: checkpoint args omit {missing}; verify workspace "
-            f"max_action_rad={env.cfg.robot.max_action_rad} "
-            f"and action_ema_alpha={env.cfg.robot.action_ema_alpha} match training.",
+            "WARNING: checkpoint predates stored workspace values; verify that max_action_rad="
+            f"{env.cfg.robot.max_action_rad}, action_ema_alpha={env.cfg.robot.action_ema_alpha} and "
+            f"control_hz={env.cfg.robot.control_hz} match training.",
             file=sys.stderr,
             flush=True,
         )
+    else:
+        for key in ("max_action_rad", "action_ema_alpha", "control_hz"):
+            val, env_val = trained["robot"][key], getattr(env.cfg.robot, key)
+            if not math.isclose(val, env_val, rel_tol=1e-6):
+                raise ValueError(f"Checkpoint was trained with {key}={val}, but the workspace config has {env_val}")
     return actor, obs_mean, obs_std, meta
 
 

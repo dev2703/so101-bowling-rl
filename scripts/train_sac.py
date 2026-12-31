@@ -173,7 +173,8 @@ def train(cfg: SACConfig) -> Path:
                 path, algo="sac", actor=actor, critic=critic, actor_opt=actor_opt, critic_opt=critic_opt,
                 actor_norm=actor_norm, critic_norm=critic_norm, actor_obs_dim=actor_obs_dim,
                 critic_obs_dim=critic_obs_dim, act_dim=act_dim, cfg_dict=asdict(cfg), global_step=global_step,
-                best_score=best_score, obs_layout_version=layout_version, critic_target=critic_target,
+                best_score=best_score, obs_layout_version=layout_version, workspace=eval_env.cfg,
+                critic_target=critic_target,
                 log_alpha=log_alpha, alpha_opt=alpha_opt,
             )
 

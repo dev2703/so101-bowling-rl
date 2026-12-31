@@ -922,10 +922,10 @@ def test_best_checkpoint_ranks_strike_then_pins_then_return(
     best_saves: list[tuple] = []
     real_save = train_script.save_checkpoint
 
-    def spy(path: Path, *args: object) -> None:
+    def spy(path: Path, *args: object, **kwargs: object) -> None:
         if path.name == "ppo_best.pt":
             best_saves.append(args[-2:])  # (global_step, best_score)
-        real_save(path, *args)
+        real_save(path, *args, **kwargs)
 
     monkeypatch.setattr(train_script, "save_checkpoint", spy)
     cfg = train_script.PPOConfig(

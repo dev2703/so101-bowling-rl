@@ -132,7 +132,7 @@ def train(cfg: PPOConfig) -> Path:
             extra = {"obs_layout_version": layout_version} if layout_version != OBS_LAYOUT_VERSION else {}
             save_checkpoint(
                 path, model, opt, actor_norm, critic_norm, actor_obs_dim, critic_obs_dim, act_dim,
-                asdict(cfg), global_step, best_score, **extra,
+                asdict(cfg), global_step, best_score, workspace=ws_cfg, **extra,
             )
 
         steps_per_env = max(1, cfg.rollout_steps // num_envs)
