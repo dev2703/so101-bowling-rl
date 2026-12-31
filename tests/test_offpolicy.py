@@ -7,6 +7,7 @@ import math
 import os
 import subprocess
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 import gymnasium as gym
@@ -29,7 +30,8 @@ from so101_bowling.algos import (
     resolve_next_obs,
     save_offpolicy_checkpoint,
 )
-from so101_bowling.policy import Actor, RunningObsNorm
+from so101_bowling.config import load_config
+from so101_bowling.policy import Actor, RunningObsNorm, load_any_actor
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ACT_DIM = 4
@@ -414,3 +416,26 @@ def test_sac_yaml_loads_tuned_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cfg.target_entropy_scale == 0.5
     assert cfg.init_alpha == 0.1
     assert cfg.utd == 0.5
+
+
+_PPO_ARGS = ("--rollout-steps", 32, "--batch-size", 32, "--epochs", 1)
+_OFFPOLICY_ARGS = ("--learning-starts", 16, "--batch-size", 8)
+
+
+@pytest.mark.parametrize("script, extra", [
+    ("train.py", _PPO_ARGS),
+    ("train_ppo_history.py", _PPO_ARGS),
+    ("train_sac.py", _OFFPOLICY_ARGS),
+    ("train_td3.py", _OFFPOLICY_ARGS),
+])
+def test_every_trainer_stores_the_workspace_it_trained_in(tmp_path: Path, script: str, extra: tuple):
+    """The real-robot bridge checks these values before motion, so each trainer has to write them."""
+    ws, out = tmp_path / "ws.yaml", tmp_path / "p.pt"
+    ws.write_text("robot: {max_action_rad: 0.08}\n")
+    _run(
+        script, *extra, "--total-steps", 32, "--num-envs", 1, "--hidden", 16, "--eval-every", 0,
+        "--save-every", 0, "--device", "cpu", "--workspace-config", ws, "--out", out,
+    )
+    meta = load_any_actor(out)[3]
+    assert meta["workspace"] == asdict(load_config(ws))
+    assert meta["workspace"]["robot"]["max_action_rad"] == 0.08

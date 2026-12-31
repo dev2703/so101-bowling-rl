@@ -20,9 +20,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from so101_bowling.config import load_config
+from so101_bowling.config import WorkspaceConfig, load_config
 from so101_bowling.env import OBS_LAYOUT_VERSION, SO101BowlingEnv
-from so101_bowling.policy import RunningObsNorm
+from so101_bowling.policy import (
+    RunningObsNorm,
+    checkpoint_payload,
+    read_actor_stats,
+    read_progress,
+    read_resume_norms,
+)
 
 LOG_STD_MIN, LOG_STD_MAX = -5.0, 2.0
 OBS_CLIP = 10.0
@@ -336,34 +342,24 @@ def save_offpolicy_checkpoint(
     actor_target: nn.Module | None = None,
     log_alpha: torch.Tensor | None = None,
     alpha_opt: torch.optim.Optimizer | None = None,
+    workspace: WorkspaceConfig | None = None,
 ) -> None:
     """Save deployable actor weights and stats plus full critic/target/optimizer resume state."""
     if algo not in ("sac", "td3"):
         raise ValueError(f"algo must be 'sac' or 'td3', got {algo!r}")
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    stats: dict[str, object] = {}
-    for prefix, norm in (("", actor_norm), ("critic_", critic_norm)):
-        for name in ("mean", "std", "var"):
-            stats[f"{prefix}obs_{name}"] = torch.from_numpy(getattr(norm, name).astype(np.float32))
-        stats[f"{prefix}obs_count"] = float(norm.count)
-    payload: dict[str, object] = {
-        "algo": algo,
-        "obs_layout_version": int(obs_layout_version),
-        "obs_dim": int(actor_obs_dim),
-        "critic_obs_dim": int(critic_obs_dim),
-        "act_dim": int(act_dim),
-        "actor_state_dict": _cpu_state(actor),
-        "critic_state_dict": _cpu_state(critic),
-        "actor_opt_state_dict": _opt_state(actor_opt),
-        "critic_opt_state_dict": _opt_state(critic_opt),
-        "log_alpha": None if log_alpha is None else log_alpha.detach().cpu().clone(),
-        "alpha_opt_state_dict": _opt_state(alpha_opt),
-        **stats,
-        "global_step": int(global_step),
-        "best_score": [float(v) for v in best_score],
-        "args": cfg_dict,
-    }
+    payload = checkpoint_payload(
+        algo=algo, actor=actor, critic=critic, actor_norm=actor_norm, critic_norm=critic_norm,
+        actor_obs_dim=actor_obs_dim, critic_obs_dim=critic_obs_dim, act_dim=act_dim, cfg_dict=cfg_dict,
+        global_step=global_step, best_score=best_score, obs_layout_version=obs_layout_version, workspace=workspace,
+    )
+    payload.update(
+        actor_opt_state_dict=_opt_state(actor_opt),
+        critic_opt_state_dict=_opt_state(critic_opt),
+        log_alpha=None if log_alpha is None else log_alpha.detach().cpu().clone(),
+        alpha_opt_state_dict=_opt_state(alpha_opt),
+    )
     if critic_target is not None:
         payload["critic_target_state_dict"] = _cpu_state(critic_target)
     if actor_target is not None:
@@ -393,13 +389,7 @@ def load_offpolicy_actor(ckpt_path: str | Path) -> tuple[nn.Module, np.ndarray, 
     hidden = int(ckpt.get("args", {}).get("hidden", 256))
     actor = build_actor(ckpt["algo"], obs_dim, act_dim, hidden)
     actor.load_state_dict(ckpt["actor_state_dict"], strict=True)
-    mean = ckpt["obs_mean"].numpy().astype(np.float32)
-    std = ckpt["obs_std"].numpy().astype(np.float32)
-    if not mean.shape == std.shape == (obs_dim,):
-        raise ValueError(f"Checkpoint obs_mean/obs_std must have shape ({obs_dim},), got {mean.shape}, {std.shape}")
-    if not (np.isfinite(mean).all() and np.isfinite(std).all() and (std > 0.0).all()):
-        raise ValueError("Checkpoint obs_mean/obs_std must be finite with obs_std > 0")
-    return actor.eval(), mean, std
+    return actor.eval(), *read_actor_stats(ckpt)
 
 
 def load_offpolicy_resume(
@@ -429,23 +419,7 @@ def load_offpolicy_resume(
         raise ValueError(f"Cannot resume: checkpoint algo must be {algo!r}, got {ckpt['algo']!r}")
     if version != obs_layout_version:
         raise ValueError(f"Cannot resume: obs_layout_version must be {obs_layout_version}, got {version}")
-    dims = (ckpt.get("obs_dim"), ckpt.get("critic_obs_dim"))
-    expected = (actor_norm.mean.size, critic_norm.mean.size)
-    if dims != expected:
-        raise ValueError(f"Cannot resume: checkpoint (obs_dim, critic_obs_dim) must be {expected}, got {dims}")
-    restored = []
-    for prefix, norm in (("", actor_norm), ("critic_", critic_norm)):
-        mean, var = (ckpt[f"{prefix}obs_{name}"].cpu().numpy().astype(np.float64) for name in ("mean", "var"))
-        count = float(ckpt[f"{prefix}obs_count"])
-        if not (
-            mean.shape == var.shape == norm.mean.shape
-            and np.isfinite(mean).all()
-            and np.isfinite(var).all()
-            and math.isfinite(count)
-        ):
-            raise ValueError(f"Cannot resume: checkpoint {prefix}obs statistics must be finite {norm.mean.shape}")
-        restored.append((norm, mean, var, count))
-
+    restored = read_resume_norms(ckpt, actor_norm, critic_norm)
     actor.load_state_dict(ckpt["actor_state_dict"], strict=True)
     critic.load_state_dict(ckpt["critic_state_dict"], strict=True)
     if critic_target is not None:
@@ -464,12 +438,4 @@ def load_offpolicy_resume(
             alpha_opt.load_state_dict(ckpt["alpha_opt_state_dict"])
     for norm, mean, var, count in restored:
         norm.mean, norm.var, norm.count = mean, var, count
-
-    best = ckpt.get("best_score")
-    if not (
-        isinstance(best, (list, tuple))
-        and len(best) == 3
-        and all(isinstance(v, (int, float)) and not math.isnan(v) for v in best)
-    ):
-        best = (-math.inf,) * 3
-    return int(ckpt.get("global_step", 0)), tuple(float(v) for v in best)
+    return read_progress(ckpt)

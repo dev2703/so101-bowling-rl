@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 import importlib.util
 import os
+from dataclasses import replace
 from pathlib import Path
 import signal
 import sys
@@ -237,7 +238,7 @@ def _make_guard():
 
 
 def _make_synthetic_ckpt(
-    tmp_path: Path, *, max_action_rad=None, action_ema_alpha=None, name="ckpt.pt", const_action=None
+    tmp_path: Path, *, name="ckpt.pt", const_action=None, legacy=False, **robot_overrides
 ) -> Path:
     ckpt_path = tmp_path / name
     model = ActorCritic(37, 4, hidden=32)
@@ -246,12 +247,12 @@ def _make_synthetic_ckpt(
             model.actor.mean.weight.zero_()
             model.actor.mean.bias.copy_(torch.tensor(const_action, dtype=torch.float32))
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
-    cfg_dict: dict[str, object] = {"hidden": 32}
-    if max_action_rad is not None:
-        cfg_dict["max_action_rad"] = max_action_rad
-    if action_ema_alpha is not None:
-        cfg_dict["action_ema_alpha"] = action_ema_alpha
-    save_checkpoint(ckpt_path, model, opt, RunningObsNorm(37), RunningObsNorm(69), 37, 69, 4, cfg_dict, 1, (-1.0, 0.0, 0.0))
+    cfg = load_config()
+    workspace = None if legacy else replace(cfg, robot=replace(cfg.robot, **robot_overrides))
+    save_checkpoint(
+        ckpt_path, model, opt, RunningObsNorm(37), RunningObsNorm(69), 37, 69, 4, {"hidden": 32}, 1,
+        (-1.0, 0.0, 0.0), workspace=workspace,
+    )
     return ckpt_path
 
 
@@ -566,18 +567,21 @@ def test_tandem_fault_and_sigint_cleanup(tmp_path: Path, monkeypatch):
 
 def test_checkpoint_validation_and_replay_gate(tmp_path: Path, capsys):
     env = SO101BowlingEnv(dr=False)
-    legacy = _make_synthetic_ckpt(tmp_path, name="legacy.pt")
     capsys.readouterr()
-    run_real.load_validated_actor(legacy, env)
-    assert "omit" in capsys.readouterr().err
+    run_real.load_validated_actor(_make_synthetic_ckpt(tmp_path, name="legacy.pt", legacy=True), env)
+    assert "predates stored workspace values" in capsys.readouterr().err
 
     with pytest.raises(ValueError, match="max_action_rad"):
         run_real.load_validated_actor(_make_synthetic_ckpt(tmp_path, max_action_rad=0.25, name="b1.pt"), env)
     with pytest.raises(ValueError, match="action_ema_alpha"):
         run_real.load_validated_actor(_make_synthetic_ckpt(tmp_path, action_ema_alpha=0.8, name="b2.pt"), env)
+    with pytest.raises(ValueError, match="control_hz"):
+        run_real.load_validated_actor(_make_synthetic_ckpt(tmp_path, control_hz=10.0, name="b3.pt"), env)
 
-    good = _make_synthetic_ckpt(tmp_path, max_action_rad=0.15, action_ema_alpha=0.5, name="good.pt")
+    good = _make_synthetic_ckpt(tmp_path, name="good.pt")
     capsys.readouterr()
+    run_real.load_validated_actor(good, env)
+    assert capsys.readouterr().err == ""
     with pytest.raises(SystemExit) as exc:
         run_real.main(["replay", "--checkpoint", str(good), "--out-dir", str(tmp_path / "gate")])
     assert exc.value.code == 2 and "did not score a legal strike" in capsys.readouterr().err
@@ -630,7 +634,7 @@ def test_real_arm_lag_and_all_algos_tandem(tmp_path: Path, monkeypatch):
 
     # Build synthetic checkpoints for ppo, ppo_history (history_len=4), sac, and td3.
     ckpts: dict[str, tuple[Path, int]] = {}
-    ckpts["ppo"] = (_make_synthetic_ckpt(tmp_path, max_action_rad=0.15, action_ema_alpha=0.5, name="ppo.pt"), 1)
+    ckpts["ppo"] = (_make_synthetic_ckpt(tmp_path, name="ppo.pt"), 1)
 
     hist_len = 4
     hist_path = tmp_path / "ppo_hist.pt"
@@ -639,13 +643,8 @@ def test_real_arm_lag_and_all_algos_tandem(tmp_path: Path, monkeypatch):
     save_checkpoint(
         hist_path, m_hist, opt_hist, RunningObsNorm(37 * hist_len), RunningObsNorm(69),
         37 * hist_len, 69, 4,
-        {"hidden": 32, "history_len": hist_len, "max_action_rad": 0.15, "action_ema_alpha": 0.5},
-        1, (-1.0, 0.0, 0.0),
+        {"hidden": 32}, 1, (-1.0, 0.0, 0.0), algo="ppo_history", history_len=hist_len, workspace=load_config(),
     )
-    payload_h = torch.load(hist_path, map_location="cpu", weights_only=True)
-    payload_h["algo"] = "ppo_history"
-    payload_h["history_len"] = hist_len
-    torch.save(payload_h, hist_path)
     ckpts["ppo_history"] = (hist_path, hist_len)
 
     critic = TwinQCritic(69, 4, hidden=32)
@@ -662,8 +661,8 @@ def test_real_arm_lag_and_all_algos_tandem(tmp_path: Path, monkeypatch):
             ap, algo=algo, actor=act_net, critic=critic, actor_opt=a_opt, critic_opt=c_opt,
             actor_norm=RunningObsNorm(37), critic_norm=RunningObsNorm(69),
             actor_obs_dim=37, critic_obs_dim=69, act_dim=4,
-            cfg_dict={"hidden": 32, "max_action_rad": 0.15, "action_ema_alpha": 0.5},
-            global_step=1, best_score=(-1.0, 0.0, 0.0),
+            cfg_dict={"hidden": 32},
+            global_step=1, best_score=(-1.0, 0.0, 0.0), workspace=load_config(),
         )
         ckpts[algo] = (ap, 1)
 

@@ -16,7 +16,13 @@ import torch.nn as nn
 
 from so101_bowling import SO101BowlingEnv, load_config, parse_policy_cli
 from so101_bowling.env import OBS_LAYOUT_VERSION
-from so101_bowling.policy import ActorCritic, ActorHistoryWrapper, RunningObsNorm, load_resume_checkpoint
+from so101_bowling.policy import (
+    ActorCritic,
+    ActorHistoryWrapper,
+    RunningObsNorm,
+    load_resume_checkpoint,
+    save_checkpoint,
+)
 
 
 @dataclass(frozen=True)
@@ -82,50 +88,6 @@ def _compute_lr(cfg: PPOHistoryConfig, update_idx: int, total_updates: int) -> f
     if cfg.lr_schedule == "cosine":
         return cfg.lr * 0.5 * (1.0 + math.cos(math.pi * progress))
     raise ValueError(f"Unsupported lr_schedule {cfg.lr_schedule!r}; expected 'linear', 'cosine', or 'constant'")
-
-
-def _save_history_checkpoint(
-    path: Path,
-    model: ActorCritic,
-    opt: torch.optim.Optimizer,
-    actor_norm: RunningObsNorm,
-    critic_norm: RunningObsNorm,
-    actor_obs_dim: int,
-    critic_obs_dim: int,
-    act_dim: int,
-    cfg: PPOHistoryConfig,
-    base_actor_dim: int,
-    obs_layout_version: int,
-    global_step: int,
-    best_score: tuple[float, float, float],
-) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    stats: dict[str, object] = {}
-    for prefix, norm in (("", actor_norm), ("critic_", critic_norm)):
-        for name in ("mean", "std", "var"):
-            stats[f"{prefix}obs_{name}"] = torch.from_numpy(getattr(norm, name).astype(np.float32))
-        stats[f"{prefix}obs_count"] = float(norm.count)
-    torch.save(
-        {
-            "obs_layout_version": obs_layout_version,
-            "algo": "ppo_history",
-            "history_len": int(cfg.history_len),
-            "base_obs_dim": int(base_actor_dim),
-            "workspace_config": cfg.workspace_config,
-            "actor_state_dict": {k: v.detach().cpu() for k, v in model.actor.state_dict().items()},
-            "critic_state_dict": {k: v.detach().cpu() for k, v in model.critic.state_dict().items()},
-            "optimizer_state_dict": opt.state_dict(),
-            "obs_dim": int(actor_obs_dim),
-            "critic_obs_dim": int(critic_obs_dim),
-            "act_dim": int(act_dim),
-            **stats,
-            "global_step": int(global_step),
-            "best_score": [float(v) for v in best_score],
-            "args": asdict(cfg),
-        },
-        path,
-    )
 
 
 def _evaluate_greedy(
@@ -215,20 +177,10 @@ def train(cfg: PPOHistoryConfig) -> Path:
             )
 
         def save(path: Path) -> None:
-            _save_history_checkpoint(
-                path,
-                model,
-                opt,
-                actor_norm,
-                critic_norm,
-                actor_obs_dim,
-                critic_obs_dim,
-                act_dim,
-                cfg,
-                base_actor_dim,
-                obs_layout_version,
-                global_step,
-                best_score,
+            save_checkpoint(
+                path, model, opt, actor_norm, critic_norm, actor_obs_dim, critic_obs_dim, act_dim,
+                asdict(cfg), global_step, best_score, obs_layout_version=obs_layout_version,
+                algo="ppo_history", history_len=cfg.history_len, workspace=ws_cfg,
             )
 
         steps_per_env = max(1, cfg.rollout_steps // num_envs)
