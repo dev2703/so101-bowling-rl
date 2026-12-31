@@ -816,7 +816,7 @@ def test_critic_dr_params_are_nominal_without_dr_and_match_randomized_model() ->
 
 def test_asymmetric_actor_critic_shapes_and_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
-    from train import _sync_rollout_model
+    from so101_bowling.ppo import _sync_rollout_model
 
     torch.manual_seed(0)
     model = ActorCritic(ACTOR_OBS_DIM, 4, hidden=64, critic_obs_dim=CRITIC_OBS_DIM)
@@ -909,6 +909,7 @@ def test_best_checkpoint_ranks_strike_then_pins_then_return(
 ) -> None:
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
     import train as train_script
+    from so101_bowling import ppo
 
     # Each evaluation is (det_ret, touch, legal, pins, strike); ranked by (strike, pins, det_ret).
     results = iter([
@@ -918,16 +919,16 @@ def test_best_checkpoint_ranks_strike_then_pins_then_return(
         (-4.0, 1.0, 1.0, 2.0, 0.2),  # strike and pins tie, higher return wins
         (-4.0, 1.0, 1.0, 2.0, 0.2),  # exact tie
     ])
-    monkeypatch.setattr(train_script, "_evaluate_greedy", lambda *_: next(results))
+    monkeypatch.setattr(ppo, "evaluate_greedy", lambda *_: next(results))
     best_saves: list[tuple] = []
-    real_save = train_script.save_checkpoint
+    real_save = ppo.save_checkpoint
 
     def spy(path: Path, *args: object, **kwargs: object) -> None:
         if path.name == "ppo_best.pt":
             best_saves.append(args[-2:])  # (global_step, best_score)
         real_save(path, *args, **kwargs)
 
-    monkeypatch.setattr(train_script, "save_checkpoint", spy)
+    monkeypatch.setattr(ppo, "save_checkpoint", spy)
     cfg = train_script.PPOConfig(
         out=str(tmp_path / "ppo.pt"), total_steps=320, rollout_steps=64, epochs=1, batch_size=32,
         eval_every=64, save_every=0, hidden=16, device="cpu",
@@ -1112,6 +1113,7 @@ def test_separate_actor_critic_grad_clipping(
 ) -> None:
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
     import train as train_script
+    from so101_bowling import ppo
 
     def grad_norm(params) -> float:
         sq = sum(float(p.grad.detach().pow(2).sum()) for p in params if p.grad is not None)
@@ -1146,14 +1148,14 @@ def test_separate_actor_critic_grad_clipping(
     assert sep_actor > 10.0 * joint_actor
 
     calls: list[tuple[frozenset[int], float]] = []
-    real_clip = train_script.nn.utils.clip_grad_norm_
+    real_clip = ppo.nn.utils.clip_grad_norm_
 
     def spy_clip(parameters, max_norm: float, *args: object, **kwargs: object):
         params = list(parameters)
         calls.append((frozenset(id(p) for p in params), float(max_norm)))
         return real_clip(params, max_norm, *args, **kwargs)
 
-    monkeypatch.setattr(train_script.nn.utils, "clip_grad_norm_", spy_clip)
+    monkeypatch.setattr(ppo.nn.utils, "clip_grad_norm_", spy_clip)
     cfg = train_script.PPOConfig(
         out=str(tmp_path / "ppo_clip.pt"),
         total_steps=64,

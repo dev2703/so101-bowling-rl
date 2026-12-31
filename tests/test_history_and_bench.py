@@ -25,14 +25,15 @@ import train as train_ppo
 import train_ppo_history
 import train_sac
 import train_td3
-from so101_bowling import SO101BowlingEnv, load_config
+from so101_bowling import SO101BowlingEnv, load_config, ppo
+from so101_bowling.algos import make_vector_env
 from so101_bowling.env import ACTOR_OBS_DIM, CRITIC_OBS_DIM, OBS_LAYOUT_VERSION
-from so101_bowling.policy import Actor, load_any_actor
+from so101_bowling.policy import Actor, ActorHistoryWrapper, load_any_actor
 
 
 def test_actor_history_wrapper_stacking_and_reset_padding():
     base_env = SO101BowlingEnv(dr=False)
-    env = train_ppo_history.ActorHistoryWrapper(base_env, history_len=4)
+    env = ActorHistoryWrapper(base_env, history_len=4)
     try:
         assert getattr(env, "obs_layout_version", None) == OBS_LAYOUT_VERSION
         assert env.observation_space["actor"].shape == (4 * ACTOR_OBS_DIM,)
@@ -68,15 +69,15 @@ def test_actor_history_wrapper_stacking_and_reset_padding():
 
 
 def test_lr_schedules():
-    cfg_cos = train_ppo_history.PPOHistoryConfig(lr=1e-3, lr_schedule="cosine")
-    cfg_lin = train_ppo_history.PPOHistoryConfig(lr=1e-3, lr_schedule="linear")
-    cfg_con = train_ppo_history.PPOHistoryConfig(lr=1e-3, lr_schedule="constant")
+    cfg_cos = ppo.PPOHistoryConfig(lr=1e-3, lr_schedule="cosine")
+    cfg_lin = ppo.PPOHistoryConfig(lr=1e-3, lr_schedule="linear")
+    cfg_con = ppo.PPOHistoryConfig(lr=1e-3, lr_schedule="constant")
 
-    assert math.isclose(train_ppo_history._compute_lr(cfg_cos, 0, 10), 1e-3)
-    assert math.isclose(train_ppo_history._compute_lr(cfg_cos, 5, 10), 5e-4, rel_tol=1e-6)
-    assert math.isclose(train_ppo_history._compute_lr(cfg_cos, 10, 10), 0.0, abs_tol=1e-12)
-    assert math.isclose(train_ppo_history._compute_lr(cfg_lin, 5, 10), 5e-4)
-    assert math.isclose(train_ppo_history._compute_lr(cfg_con, 9, 10), 1e-3)
+    assert math.isclose(ppo._compute_lr(cfg_cos, 0, 10), 1e-3)
+    assert math.isclose(ppo._compute_lr(cfg_cos, 5, 10), 5e-4, rel_tol=1e-6)
+    assert math.isclose(ppo._compute_lr(cfg_cos, 10, 10), 0.0, abs_tol=1e-12)
+    assert math.isclose(ppo._compute_lr(cfg_lin, 5, 10), 5e-4)
+    assert math.isclose(ppo._compute_lr(cfg_con, 9, 10), 1e-3)
 
 
 def test_train_ppo_history_smoke_and_resume(tmp_path: Path):
@@ -498,7 +499,7 @@ def test_v4_best_score_ranks_mean_pins_and_async_spawn(tmp_path: Path, monkeypat
     ws6 = str(Path(__file__).resolve().parents[1] / "configs" / "workspace_hard_6pin.yaml")
     out_ckpt = tmp_path / "ppo_v4_rank.pt"
     evals = iter([(-1.0, 1.0, 1.0, 1.0, 0.50), (15.0, 1.0, 1.0, 3.0, 0.20)])
-    monkeypatch.setattr(train_ppo, "_evaluate_greedy", lambda *_a, **_kw: next(evals))
+    monkeypatch.setattr(ppo, "evaluate_greedy", lambda *_a, **_kw: next(evals))
 
     cfg = train_ppo.PPOConfig(
         total_steps=64,
@@ -521,7 +522,7 @@ def test_v4_best_score_ranks_mean_pins_and_async_spawn(tmp_path: Path, monkeypat
     best = torch.load(tmp_path / "ppo_v4_rank_best.pt", map_location="cpu", weights_only=True)
     assert best["global_step"] == 64
 
-    envs = train_ppo._make_vector_env(train_ppo.PPOConfig(num_envs=2), 2)
+    envs = make_vector_env(2, dr=True)
     try:
         assert isinstance(envs, gym.vector.AsyncVectorEnv)
         obs, _ = envs.reset(seed=[0, 1])
@@ -713,7 +714,6 @@ def test_actor_history_wrapper_single_source_of_truth():
 
     assert "ActorHistoryWrapper" in so101_bowling.__all__
     assert so101_bowling.ActorHistoryWrapper is policy.ActorHistoryWrapper
-    assert train_ppo_history.ActorHistoryWrapper is policy.ActorHistoryWrapper
     assert benchmark.ActorHistoryWrapper is policy.ActorHistoryWrapper
 
 

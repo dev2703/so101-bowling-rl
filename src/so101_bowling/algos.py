@@ -1,4 +1,4 @@
-"""Shared building blocks for the asymmetric off-policy trainers (SAC and TD3).
+"""Env, evaluation and off-policy (SAC and TD3) building blocks shared by the trainers.
 
 The actor sees only the deployable observation; the critic sees the wider privileged one. The replay
 buffer stores *raw* observations so that sampled batches are normalized with the current
@@ -23,6 +23,7 @@ import torch.nn.functional as F
 from so101_bowling.config import WorkspaceConfig, load_config
 from so101_bowling.env import OBS_LAYOUT_VERSION, SO101BowlingEnv
 from so101_bowling.policy import (
+    ActorHistoryWrapper,
     RunningObsNorm,
     checkpoint_payload,
     read_actor_stats,
@@ -37,13 +38,17 @@ OBS_CLIP = 10.0
 # --------------------------------------------------------------------------------------
 # Environment helpers
 # --------------------------------------------------------------------------------------
-def make_env(dr: bool, workspace_config: str = "") -> SO101BowlingEnv:
+def make_env(dr: bool, workspace_config: str = "", history_len: int = 1) -> SO101BowlingEnv | ActorHistoryWrapper:
     """Top-level so AsyncVectorEnv workers can unpickle it under the spawn start method."""
-    return SO101BowlingEnv(cfg=load_config(workspace_config or None), dr=dr)
+    env = SO101BowlingEnv(cfg=load_config(workspace_config or None), dr=dr)
+    return ActorHistoryWrapper(env, history_len=history_len) if history_len > 1 else env
 
 
-def make_vector_env(num_envs: int, dr: bool, workspace_config: str = "") -> gym.vector.VectorEnv:
-    env_fns = [partial(make_env, dr=dr, workspace_config=workspace_config) for _ in range(num_envs)]
+def make_vector_env(
+    num_envs: int, dr: bool, workspace_config: str = "", history_len: int = 1
+) -> gym.vector.VectorEnv:
+    make = partial(make_env, dr=dr, workspace_config=workspace_config, history_len=history_len)
+    env_fns = [make] * num_envs
     if num_envs > 1:
         return gym.vector.AsyncVectorEnv(
             env_fns, context="spawn", autoreset_mode=gym.vector.AutoresetMode.SAME_STEP
