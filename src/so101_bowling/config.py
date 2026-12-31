@@ -287,12 +287,29 @@ def _load_yaml_mapping(path: Path, kind: str, cls_name: str, valid_keys: set[str
     return raw
 
 
+def _load_workspace_yaml(path: Path, parents: tuple[Path, ...] = ()) -> dict[str, Any]:
+    """Read a workspace YAML, merging it key by key within each section over the files it ``extends``."""
+    path = path.resolve()
+    if path in parents:
+        raise ValueError(f"Circular extends: {' -> '.join(p.name for p in (*parents, path))}")
+    valid = {f.name for f in fields(WorkspaceConfig)} | {"extends"}
+    raw = _load_yaml_mapping(path, "Workspace config", "WorkspaceConfig", valid)
+    bases = raw.pop("extends", None) or []
+    bases = [bases] if isinstance(bases, str) else bases
+    layers = [_load_workspace_yaml(path.parent / base, (*parents, path)) for base in bases]
+    merged: dict[str, Any] = {}
+    for layer in (*layers, raw):
+        for section, values in layer.items():
+            if isinstance(values, dict):
+                merged[section] = {**(merged.get(section) or {}), **values}
+            elif values is not None or section not in merged:  # an empty section header overrides nothing
+                merged[section] = values
+    return merged
+
+
 def load_config(path: str | Path | None = None) -> WorkspaceConfig:
-    """Load WorkspaceConfig from YAML, defaulting to configs/workspace.yaml."""
-    cfg_path = Path(path) if path is not None else _DEFAULT_WORKSPACE_YAML
-    raw = _load_yaml_mapping(
-        cfg_path, "Workspace config", "WorkspaceConfig", {f.name for f in fields(WorkspaceConfig)}
-    )
+    """Load WorkspaceConfig from YAML (following ``extends``), defaulting to configs/workspace.yaml."""
+    raw = _load_workspace_yaml(Path(path) if path is not None else _DEFAULT_WORKSPACE_YAML)
     hints = get_type_hints(WorkspaceConfig)
     return WorkspaceConfig(**{name: _build_section(hints[name], raw.get(name, {})) for name in hints})
 

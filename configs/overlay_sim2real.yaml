@@ -1,0 +1,17 @@
+# Sim2real overlay: hardware DR calibrated to runs/real/shadow_20261203_132155.npz, multi-start poses.
+# Layered on top of the hard 3-pin / 6-pin configs; recalibrate here and both pick it up.
+
+reward:
+  use_nearest_pin_approach: true
+  normalize_pin_reward: true
+  w_tracking_err: 0.02
+
+dr:
+  joint_frictionloss_scale: [1.0, 4.0]
+  servo_tau_range_s: [0.02, 0.11]
+  max_relative_target_rad: 0.5236  # 30 deg per goal write, matching run_real.py
+  joint_backlash_range_rad: [0.002, 0.020]
+  elbow_sag_range_rad: [0.0, 0.055]
+  # Randomized start arm pose
+  init_qpos_noise_std: 0.035
+  start_pose_presets: [nominal, tucked_high, pan_left, pan_right, elbow_sagged, retracted]

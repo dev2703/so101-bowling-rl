@@ -854,3 +854,37 @@ def test_sim2real_configs_pass_checker_and_reset_cleanly(path: Path, version: in
         hw = info["hw_metrics"]
         assert set(hw) == HW_KEYS
         assert all(np.isfinite(v) for k, v in hw.items() if k not in ("start_pose", "preset")), seed
+
+
+# ---------------------------------------------------------------------- config inheritance
+
+
+def test_extends_merges_sections_key_by_key_and_later_layers_win(tmp_path: Path):
+    (tmp_path / "a.yaml").write_text("ball: {mass: 0.05, radius: 0.04}\ndr: {table_tilt_deg: 1.0}\n")
+    (tmp_path / "b.yaml").write_text("ball: {mass: 0.06}\ndr:\n")
+    (tmp_path / "c.yaml").write_text("extends: [a.yaml, b.yaml]\nball: {spawn_pos: [0.3, 0.0]}\n")
+    cfg = load_config(tmp_path / "c.yaml")
+    assert (cfg.ball.mass, cfg.ball.radius, cfg.ball.spawn_pos) == (0.06, 0.04, (0.3, 0.0))
+    assert cfg.dr.table_tilt_deg == 1.0  # an empty section header overrides nothing
+
+
+def test_extends_rejects_cycles_missing_files_and_unknown_keys(tmp_path: Path):
+    (tmp_path / "a.yaml").write_text("extends: b.yaml\n")
+    (tmp_path / "b.yaml").write_text("extends: a.yaml\n")
+    with pytest.raises(ValueError, match="Circular extends: a.yaml -> b.yaml -> a.yaml"):
+        load_config(tmp_path / "a.yaml")
+    (tmp_path / "c.yaml").write_text("extends: nope.yaml\n")
+    with pytest.raises(FileNotFoundError, match="nope.yaml"):
+        load_config(tmp_path / "c.yaml")
+    (tmp_path / "d.yaml").write_text("ball: {bounciness: 1}\n")
+    (tmp_path / "e.yaml").write_text("extends: d.yaml\n")
+    with pytest.raises(ValueError, match="bounciness"):
+        load_config(tmp_path / "e.yaml")
+
+
+def test_sim2real_configs_share_one_calibration():
+    three, six = load_config(SIM2REAL_3PIN), load_config(SIM2REAL_6PIN)
+    assert three.reward == six.reward
+    assert replace(
+        six.dr, use_pin_mask=False, scene_presets=(), obstacle_enabled=False, obstacle_prob=0.0
+    ) == three.dr
