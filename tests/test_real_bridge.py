@@ -597,11 +597,32 @@ def test_dry_run_modes(tmp_path: Path, mode: str):
     with np.load(files[0]) as d:
         for k in ("t", "target", "q_real", "send_ms", "read_ms", "loop_ms"):
             assert (len(d[k]) == 40) if mode == "shadow" else (0 < len(d[k]) <= 40)
-        extra = {"shadow": ("q_sim",), "replay": ("q_sim", "paddle_sim", "legal_strike", "credited_pins", "truncated"),
-                 "tandem": ("obs_actor", "qd", "legal_strike", "credited_pins")}[mode]
+        extra = {"shadow": ("q_sim",), "replay": ("q_sim", "paddle_sim", "sim_legal_strike", "sim_credited_pins", "ball_xy", "truncated"),
+                 "tandem": ("obs_actor", "qd", "sim_legal_strike", "sim_credited_pins", "ball_xy")}[mode]
         for k in (*extra, "fault", "interrupted"):
             assert k in d
         assert bool(d["fault"]) is False and bool(d["interrupted"]) is False
+
+
+@pytest.mark.parametrize("mode", ["replay", "tandem"])
+def test_ball_xy_moves_simulated_ball(tmp_path: Path, mode: str):
+    ckpt = _make_synthetic_ckpt(tmp_path)
+    argv = [mode, "--checkpoint", str(ckpt), "--max-ticks", "3", "--ball-xy", "0.30,-0.04", "--out-dir", str(tmp_path)]
+    if mode == "replay":
+        argv.append("--allow-non-strike")
+    assert run_real.main(argv) == 0
+    with np.load(next(tmp_path.glob(f"{mode}_*.npz"))) as d:
+        assert d["ball_xy"].tolist() == [0.30, -0.04]
+        if mode == "tandem":  # actor obs 15:17 is the perceived ball xy
+            assert d["obs_actor"][0, 15:17] == pytest.approx([0.30, -0.04], abs=2e-3)
+
+
+@pytest.mark.parametrize("raw", ["0.28", "a,b", "nan,0", "0.40,0", "0.28,0.09"])
+def test_ball_xy_rejects_bad_or_untrained_positions(tmp_path: Path, capsys, raw: str):
+    argv = ["tandem", "--checkpoint", str(_make_synthetic_ckpt(tmp_path)), "--ball-xy", raw, "--out-dir", str(tmp_path)]
+    with pytest.raises(SystemExit) as exc:
+        run_real.main(argv)
+    assert exc.value.code == 2 and "--ball-xy" in capsys.readouterr().err
 
 
 def test_live_flag_errors(tmp_path: Path, monkeypatch, capsys):
@@ -694,8 +715,8 @@ def test_real_arm_lag_and_all_algos_tandem(tmp_path: Path, monkeypatch):
             assert run_real.main(["tandem", "--checkpoint", str(trained), "--out-dir", str(t_dir)]) == 0
             with np.load(next(t_dir.glob("tandem_*.npz"))) as d:
                 assert bool(d["fault"]) is False
-                assert bool(d["legal_strike"]) is True
-                assert int(d["credited_pins"]) == 3
+                assert bool(d["sim_legal_strike"]) is True
+                assert int(d["sim_credited_pins"]) == 3
 
 
 def test_npz_fault_reason_traceback_ramp_and_dwell(tmp_path: Path, monkeypatch):
@@ -961,5 +982,5 @@ def test_trained_ppo_history_strikes_with_elbow_sag(tmp_path: Path, monkeypatch)
     assert run_real.main(["tandem", "--checkpoint", str(trained), "--out-dir", str(tmp_path)]) == 0
     with np.load(next(tmp_path.glob("tandem_*.npz"))) as d:
         assert bool(d["fault"]) is False
-        assert bool(d["legal_strike"]) is True
+        assert bool(d["sim_legal_strike"]) is True
         assert np.min(d["target"][:, 2] - d["q_real"][:, 2]) < -0.04  # sag was actually exercised

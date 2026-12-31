@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import datetime
 import math
 from pathlib import Path
@@ -607,12 +608,33 @@ def _make_arm(args: argparse.Namespace, cal: CalibrationMap, home6: Mapping[str,
                       dead_ticks=args.fake_dead_ticks, elbow_sag=args.fake_elbow_sag)
 
 
+def place_ball(cfg: WorkspaceConfig, raw: str) -> WorkspaceConfig:
+    """Move the simulated ball to its measured "X,Y" (metres), within the spawn range policies trained on."""
+    try:
+        x, y = (float(v) for v in raw.split(","))
+    except ValueError:
+        raise ValueError(f"--ball-xy needs two numbers X,Y in metres, got {raw!r}") from None
+    (x0, y0), dx, dy = cfg.ball.spawn_pos, cfg.dr.ball_spawn_dx, cfg.dr.ball_spawn_dy
+    if not (abs(x - x0) <= dx + 1e-9 and abs(y - y0) <= dy + 1e-9):
+        raise ValueError(
+            f"--ball-xy {raw} is outside the trained spawn range "
+            f"x=[{x0 - dx:.3f}, {x0 + dx:.3f}] y=[{y0 - dy:.3f}, {y0 + dy:.3f}] m; move the ball"
+        )
+    return replace(cfg, ball=replace(cfg.ball, spawn_pos=(x, y)))
+
+
 def _setup(
     args: argparse.Namespace,
 ) -> tuple[WorkspaceConfig, CalibrationMap, SO101BowlingEnv, SafetyGuard, dict[str, float]]:
     ws_cfg_arg = getattr(args, "workspace_config", None)
     max_track = float(getattr(args, "max_tracking_err", 0.60))
     cfg, cal = load_config(ws_cfg_arg), load_calibration()
+    if getattr(args, "ball_xy", None) is not None:
+        try:
+            cfg = place_ball(cfg, args.ball_xy)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
     limits = intersect_joint_limits(cal)
     env = SO101BowlingEnv(cfg=cfg, cal=cal, dr=False)
     guard = SafetyGuard(
@@ -782,7 +804,7 @@ def _compensate_replay(
 
 
 def run_replay(args: argparse.Namespace, signs: Mapping[str, float] | None) -> int:
-    _cfg, cal, env, guard, home6 = _setup(args)
+    cfg, cal, env, guard, home6 = _setup(args)
     actor, obs_mean, obs_std, meta = load_validated_actor(args.checkpoint, env)
     t_list, q_list, p_list, info = _rollout_nominal(
         env, guard, home6, actor, obs_mean, obs_std, args.seed, history_len=int(meta["history_len"])
@@ -833,8 +855,9 @@ def run_replay(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
         return {
             "q_sim": q_sim,
             "paddle_sim": p_sim,
-            "legal_strike": np.bool_(strike),
-            "credited_pins": np.int64(pins),
+            "sim_legal_strike": np.bool_(strike),
+            "sim_credited_pins": np.int64(pins),
+            "ball_xy": np.asarray(cfg.ball.spawn_pos, dtype=np.float64),
             "truncated": np.bool_(truncated),
             "interp_substeps": np.int64(n_sub),
             "lead_s": np.float64(lead_s),
@@ -949,7 +972,7 @@ def run_tandem(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
         legal, pins = bool(info.get("legal_delivery")), int(info.get("credited_pins", 0))
         strike, reason = bool(info.get("legal_strike")), info.get("end_reason", "incomplete")
         print(
-            f"[tandem] Episode: steps={state['steps']} legal={int(legal)} "
+            f"[tandem] Simulated twin (not the real pins): steps={state['steps']} legal={int(legal)} "
             f"pins={pins} strike={int(strike)} reason={reason}",
             flush=True,
         )
@@ -961,8 +984,9 @@ def run_tandem(args: argparse.Namespace, signs: Mapping[str, float] | None) -> i
                 np.asarray(obs_hist, dtype=np.float32) if obs_hist else np.zeros((0, wrapped_obs_dim), dtype=np.float32)
             ),
             "qd": np.asarray(qd_hist, dtype=np.float32) if qd_hist else np.zeros((0, 4), dtype=np.float32),
-            "legal_strike": np.bool_(strike),
-            "credited_pins": np.int64(pins),
+            "sim_legal_strike": np.bool_(strike),
+            "sim_credited_pins": np.int64(pins),
+            "ball_xy": np.asarray(cfg.ball.spawn_pos, dtype=np.float64),
         }
 
     try:
@@ -1008,6 +1032,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         sp.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Directory for saved telemetry .npz.")
         if mode in ("replay", "tandem"):
             sp.add_argument("--checkpoint", type=Path, required=True, help="Path to .pt checkpoint.")
+            sp.add_argument(
+                "--ball-xy", type=str, default=None, metavar="X,Y",
+                help="Measured real ball centre in metres from the robot base (default: workspace spawn_pos). "
+                     "The policy only sees this simulated ball, never the real one.",
+            )
             sp.add_argument("--seed", type=int, default=0, help="Reset seed (dr=False makes rollouts seed-invariant).")
         if mode == "tandem":
             sp.add_argument("--gui", action="store_true", help="Show twin sim in MuJoCo viewer (use mjpython on macOS).")

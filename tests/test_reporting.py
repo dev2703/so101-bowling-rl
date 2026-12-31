@@ -320,7 +320,7 @@ def test_analyze_real_npz_shadow_tandem_replay_modes(tmp_path: Path):
     assert shadow["mode"] == "shadow"
     assert shadow["sim_vs_real_rms_rad"] == pytest.approx(math.sqrt((0.01**2 + 0.02**2) / 4.0))
     assert shadow["sim_vs_real_peak_rad"] == pytest.approx(0.02)
-    assert "legal_strike" not in shadow and "credited_pins" not in shadow
+    assert "sim_legal_strike" not in shadow and "sim_credited_pins" not in shadow
 
     # replay: q_sim per policy step, compared against the last substep's q_real.
     n_sub = 2
@@ -339,7 +339,7 @@ def test_analyze_real_npz_shadow_tandem_replay_modes(tmp_path: Path):
     assert replay["mode"] == "replay"
     assert replay["sim_vs_real_rms_rad"] == pytest.approx(0.03)
     assert replay["sim_vs_real_peak_rad"] == pytest.approx(0.03)
-    assert replay["legal_strike"] is False and replay["credited_pins"] == 1
+    assert replay["sim_legal_strike"] is False and replay["sim_credited_pins"] == 1
 
     tandem = rs.analyze_real_npz(
         _save_npz(
@@ -347,13 +347,13 @@ def test_analyze_real_npz_shadow_tandem_replay_modes(tmp_path: Path):
             **arrs,
             obs_actor=np.zeros((n, 8), dtype=np.float32),
             qd=np.zeros((n, 4), dtype=np.float32),
-            legal_strike=np.bool_(True),
-            credited_pins=np.int64(3),
+            sim_legal_strike=np.bool_(True),
+            sim_credited_pins=np.int64(3),
         )
     )
     assert tandem["mode"] == "tandem"
-    assert tandem["legal_strike"] is True and type(tandem["legal_strike"]) is bool
-    assert tandem["credited_pins"] == 3 and type(tandem["credited_pins"]) is int
+    assert tandem["sim_legal_strike"] is True and type(tandem["sim_legal_strike"]) is bool
+    assert tandem["sim_credited_pins"] == 3 and type(tandem["sim_credited_pins"]) is int
     assert "sim_vs_real_rms_rad" not in tandem
 
 

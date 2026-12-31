@@ -106,7 +106,7 @@ Live run order:
 # 1. Shadow: small +-0.15 rad steps per joint vs sim (confirm gains, elbow sag, and joint signs)
 uv run python scripts/run_real.py shadow --live --port /dev/tty.usbmodemXXXX --servo-p 32
 
-# 2. Replay: open-loop dr=False rollout; place the ball within +-1 cm of (28, 0) cm
+# 2. Replay: open-loop dr=False rollout; place the ball within +-1 cm of (28, 0) cm, or measure it and pass --ball-xy
 #    Optional smoothing / lag compensation: --interp-substeps 5 --lead-s 0.06
 uv run python scripts/run_real.py replay --checkpoint checkpoints/colab_wave2/ppo_hist_1m5_hard3_best.pt \
   --live --port /dev/tty.usbmodemXXXX --joint-signs 1,1,1,1,1 --servo-p 32
@@ -115,6 +115,8 @@ uv run python scripts/run_real.py replay --checkpoint checkpoints/colab_wave2/pp
 uv run python scripts/run_real.py tandem --checkpoint checkpoints/colab_wave2/ppo_hist_1m5_hard3_best.pt \
   --live --port /dev/tty.usbmodemXXXX --joint-signs 1,1,1,1,1 --servo-p 32
 ```
+
+**The policy never sees the real ball or pins.** `tandem` closes the loop on the arm joints only; ball and pins are simulated, so `sim_legal_strike` / `sim_credited_pins` in the saved `.npz` are twin results, not real ones. Write down the real pin count yourself. `--ball-xy X,Y` (metres from the base centre, e.g. `0.30,-0.02`) puts the simulated ball where you measured the real one; positions outside the trained spawn range are rejected.
 
 `--joint-signs` (5 comma-separated +-1 values) is required for live `replay`/`tandem`; determine them in `shadow` first. `--robot-id` selects the LeRobot calibration (default `aligned_follower`).
 
