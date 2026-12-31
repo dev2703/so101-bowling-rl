@@ -371,10 +371,11 @@ def analyze_real_npz(path: Path, *, step_thresh_rad: float = 0.03) -> dict[str, 
                 out["sim_vs_real_rms_rad"] = float(np.sqrt(np.mean(diff_sim**2)))
                 out["sim_vs_real_peak_rad"] = float(np.max(np.abs(diff_sim)))
 
-        if "legal_strike" in keys:
-            out["legal_strike"] = _scalar_bool(data["legal_strike"])
-        if "credited_pins" in keys:
-            out["credited_pins"] = _scalar_int(data["credited_pins"])
+        # Outcomes come from the simulated twin; older logs stored them without the sim_ prefix.
+        for name, cast in (("legal_strike", _scalar_bool), ("credited_pins", _scalar_int)):
+            key = f"sim_{name}" if f"sim_{name}" in keys else name
+            if key in keys:
+                out[f"sim_{name}"] = cast(data[key])
 
         return out
 
@@ -587,14 +588,14 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.extend([
             "",
             "## Real-Robot Telemetry",
-            "| Session | Mode | Ticks | Duration (s) | Fault | Int | Overall RMS | Overall Peak | Stall Ticks | Sim-vs-Real RMS | Strike / Pins |",
+            "| Session | Mode | Ticks | Duration (s) | Fault | Int | Overall RMS | Overall Peak | Stall Ticks | Sim-vs-Real RMS | Twin Strike / Pins (sim) |",
             "| --- | --- | ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | --- |",
         ])
         for s in real_sessions:
             sim_rms = _fmt_opt(s.get("sim_vs_real_rms_rad"), ".4f")
             outcome = (
-                f"{int(bool(s['legal_strike']))} / {s['credited_pins']}"
-                if "legal_strike" in s and "credited_pins" in s
+                f"{int(bool(s['sim_legal_strike']))} / {s['sim_credited_pins']}"
+                if "sim_legal_strike" in s and "sim_credited_pins" in s
                 else "-"
             )
             lines.append(
